@@ -125,6 +125,6 @@ def test_human_spec_compiles_blueprint_atlas_and_cockpit_projections() -> None:
 
     cockpit = build_cockpit_entry()
     assert cockpit["slug"] == "docubridge"
-    assert cockpit["path"] == "/docubridge/"
+    assert cockpit["path"] == "/blueprints/docubridge/"
     assert cockpit["from_human_spec"] is True
     assert cockpit["ports_count"] == 14

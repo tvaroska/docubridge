@@ -450,6 +450,6 @@ ATLAS_SUMMARY = AtlasSummarySpec(
     cockpit_sub_group="Core Platform",
     cockpit_role="6-Zone Bridge + Hallucination Firewall",
     cockpit_grade="5.0-6.2/10",
-    cockpit_path="/docubridge/",
+    cockpit_path="/blueprints/docubridge/",
     cockpit_keywords="docubridge a2a worm sql okf agent gym schema refinery",
 )
