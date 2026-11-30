@@ -944,7 +944,7 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Chronological W3C Trace Waterfall (<span class="mono">v_trace_waterfall</span>)</h2>
+            <h2 class="card-title">Chronological W3C Trace Waterfall (<span class="mono">otel_spans</span>)</h2>
             <div class="card-sub">Sub-millisecond span hierarchy with OpenTelemetry <span class="mono">gen_ai.request.model</span> and FinOps traffic attribution.</div>
           </div>
           <span class="badge badge-navy" id="waterfall-total-ms-badge">End-to-End Trace</span>
@@ -969,7 +969,7 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Per-Step Latency Percentiles (<span class="mono">v_step_latency_analytics</span>)</h2>
+            <h2 class="card-title">Per-Step Latency Percentiles (<span class="mono">otel_spans</span>)</h2>
             <div class="card-sub">Real-time p50, p95, p99 latency &amp; error rate across all instrumented steps.</div>
           </div>
           <span class="badge badge-green">0.0% Error Rate</span>
@@ -995,7 +995,7 @@
     <div class="card" id="bq-sql-eval-card" style="margin-top:16px;">
       <div class="card-header">
         <div>
-          <h2 class="card-title">🧮 BigQuery SQL Trace Evaluation (<span class="mono">v_trace_sql_evaluation</span> + <span class="mono">AI.GENERATE_TABLE</span>)</h2>
+          <h2 class="card-title">🧮 BigQuery SQL Trace Evaluation (<span class="mono">otel_spans</span> + <span class="mono">AI.GENERATE_TABLE</span>)</h2>
           <div class="card-sub">
             Tier 1 deterministic SQL <span class="mono">Rule 0</span> trajectory invariants evaluate 100% of traces at <span class="mono">$0</span> LLM cost, pre-filtering only anomalous/escalated/canary traces for Tier 2 <span class="mono">AI.GENERATE_TABLE</span> (<span class="mono">gemini-4-argon</span>) and Tier 3 SQL Rogan-Gladen debiasing.
           </div>
@@ -1013,7 +1013,7 @@
           <table class="data-table">
             <thead>
               <tr>
-                <th>Deterministic SQL Trajectory Gate (<span class="mono">v_trace_sql_evaluation</span>)</th>
+                <th>Deterministic SQL Trajectory Gate (<span class="mono">Rule 0</span>)</th>
                 <th>BigQuery Standard SQL Predicate</th>
                 <th>Pass Rate</th>
                 <th>Verdict</th>
@@ -1069,16 +1069,13 @@
           <pre id="bq-sql-query-code" class="mono" style="margin:0;font-size:11px;line-height:1.45;color:#e2e8f0;overflow-x:auto;max-height:220px;white-space:pre;">-- Tier 1 (Rule 0): Deterministic SQL Trajectory &amp; Governance Gate ($0 LLM Token Cost)
 SELECT
   trace_id,
-  entity_id,
-  gate_1_pii_redacted_before_extract,
-  gate_2_spiffe_zero_trust_verified,
-  gate_3_decimal_math_and_bitemporal_audit,
-  gate_4_oversight_anti_rubber_stamp,
-  gate_5_finops_workhorse_right_sized,
-  rule0_sql_all_passed,
-  needs_llm_judge_sampling
-FROM `docubridge-showcase.docubridge_telemetry.v_trace_sql_evaluation`
-ORDER BY trace_started_at DESC
+  MAX(entity_id) AS entity_id,
+  MIN(start_time) AS trace_start_time,
+  COUNT(*) AS span_count,
+  COUNTIF(status = 'ERROR') = 0 AS step1_pass
+FROM `docubridge-showcase.docubridge_telemetry.otel_spans`
+GROUP BY trace_id
+ORDER BY trace_start_time DESC
 LIMIT 100;</pre>
         </div>
       </div>

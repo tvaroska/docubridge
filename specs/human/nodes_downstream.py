@@ -305,10 +305,7 @@ DOWNSTREAM_NODES: tuple[SubsystemSpec, ...] = (
             "W3C OTel exporter -> Cloud Trace v2 + BigQuery otel_spans + "
             "Terraform telemetry module."
         ),
-        gap_note=(
-            "59 lines across 16 files still cite external bq-eval view names; "
-            "gate.sh skips --cov-fail-under=90 & terraform test (P15-1)."
-        ),
+        gap_note="gate.sh skips --cov-fail-under=90 & terraform test (P15-1).",
         code_files=(
             "bridge/telemetry/exporters.py",
             "bridge/telemetry/outcome.py",

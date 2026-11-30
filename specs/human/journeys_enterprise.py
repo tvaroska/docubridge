@@ -343,10 +343,7 @@ ENTERPRISE_JOURNEYS: tuple[JourneySpec, ...] = (
             "14 dual-mode Port interfaces, AST import/InMemory guards."
         ),
         external_build="GCP Cloud Trace v2, BigQuery telemetry dataset, Cloud Build 4-track CI.",
-        blocking_gap=(
-            "59 lines in 16 files name external bq-eval views directly (decided "
-            "2026-11-24 to decouple); scripts/gate.sh misses --cov-fail-under=90."
-        ),
+        blocking_gap="scripts/gate.sh misses --cov-fail-under=90.",
         matrix={
             "core": "PORT-1..14 · ENT-8 · TEST-1..5",
             "eval": "5 Rule 0 SQL gates + P15 gate fixes",
@@ -406,12 +403,12 @@ ENTERPRISE_JOURNEYS: tuple[JourneySpec, ...] = (
                     "traffic, sampling ~5% for Gemini judging + Rogan-Gladen debiasing."
                 ),
                 spec_action=(
-                    "v_trace_sql_evaluation checks PII scrub, SPIFFE auth, Decimal "
-                    "audit, RSR rigor & model tiering."
+                    "Self-contained Rule 0 SQL checks PII scrub, SPIFFE auth, Decimal "
+                    "audit, RSR rigor & model tiering over otel_spans."
                 ),
                 delta_note="Cuts LLM judge spend ~95% while correcting judge bias.",
                 adrs=("ADR-12",),
-                gap="59 lines cite external bq-eval views; gate.sh skips --cov-fail-under=90.",
+                gap="gate.sh skips --cov-fail-under=90.",
             ),
         ),
     ),

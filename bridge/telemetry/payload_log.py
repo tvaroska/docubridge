@@ -1,7 +1,7 @@
 """Structured trace-correlated payload logger for Cloud Logging (`obs_logs._AllLogs`).
 
 Emits a single JSON line per evaluated turn to stdout when Cloud Observability OTLP is
-enabled so `agent_eval.trace_payloads` has deterministic `user_prompt`,
+enabled so Cloud Logging (`obs_logs._AllLogs`) has deterministic `user_prompt`,
 `retrieved_context`, and `final_response` fields on both `Path-A` (0-token) and `Path-B`
 traces.
 """

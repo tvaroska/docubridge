@@ -582,7 +582,7 @@ async def _capture_parts_4_to_5(
             window.setCaption(
               'PART 5 · LIVE OPENTELEMETRY & BIGQUERY WATERFALL X-RAY',
               'Every browser click propagates W3C traceparent across all 22 spans into Cloud Trace v2 & BigQuery otel_spans.',
-              'GET /v1/telemetry/analytics -> v_step_latency_analytics + v_trace_waterfall + v_entity_pipeline_summary'
+              'GET /v1/telemetry/analytics -> step latency, W3C trace waterfall & entity pipeline rollup (otel_spans)'
             );
             """,
             11.0,

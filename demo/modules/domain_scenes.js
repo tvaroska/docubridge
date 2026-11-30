@@ -75,7 +75,7 @@ export function switchScene(sceneId, stepIndex, isExternalPortal) {
     setCaption(
       `STAGE 5 · W3C OPENTELEMETRY TRACE WATERFALL & BIGQUERY X-RAY (${domLabel})`,
       "Live sub-millisecond W3C traceparent spans across all 6 architecture zones & Agent Gym streaming to BigQuery (docubridge-showcase.docubridge_telemetry.otel_spans).",
-      "GET /v1/telemetry/analytics -> v_trace_waterfall + v_step_latency_analytics + v_entity_pipeline_summary"
+      "GET /v1/telemetry/analytics -> step latency, W3C trace waterfall & entity pipeline rollup (otel_spans)"
     );
   }
 }

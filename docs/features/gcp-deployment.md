@@ -1371,14 +1371,14 @@ Cloud Logging (`logging.googleapis.com/trace`), and (3) BigQuery (`docubridge_te
     `parent_span_id`, `name`, `kind`, `start_time`, `end_time`, `duration_ms`, `status`,
     `service_name`, `zone`, `entity_id`, `doc_id`, `doctype`, `actor_role`, `actor_principal`,
     `agent_spiffe_id`, and `attributes_json`.
-  - Three deduplicated SQL analytics views (`ROW_NUMBER() OVER (PARTITION BY trace_id, span_id
+  - Three deduplicated `/v1/telemetry/analytics` & `otel_spans` projections (`ROW_NUMBER() OVER (PARTITION BY trace_id, span_id
     ORDER BY start_time DESC)` CTE):
-    - `v_step_latency_analytics`: `span_count`, `error_count`, `error_rate_pct`, `avg_duration_ms`,
+    - Step latency percentiles (`step_latency`): `span_count`, `error_count`, `error_rate_pct`, `avg_duration_ms`,
       `p50_duration_ms`, `p95_duration_ms`, `p99_duration_ms`, and `max_duration_ms` per
       `(span_name, zone)`.
-    - `v_trace_waterfall`: chronological span waterfall with `offset_ms` relative to the
+    - Chronological trace waterfall (`trace_waterfall`): chronological span waterfall with `offset_ms` relative to the
       earliest span in each `trace_id`.
-    - `v_entity_pipeline_summary`: per-trace execution rollup (`total_spans`,
+    - Entity pipeline rollup (`entity_pipeline_summary`): per-trace execution rollup (`total_spans`,
       `distinct_step_names`, `pii_redaction_spans`, `worm_vault_locks`,
       `operational_store_promotions`, `bitemporal_queries`, `bigquery_cdc_syncs`,
       `lineage_traces`, `spiffe_svid_verifications`, `inbox_governance_actions`,
@@ -1401,8 +1401,8 @@ Cloud Logging (`logging.googleapis.com/trace`), and (3) BigQuery (`docubridge_te
   `intValue` / `boolValue`), and unknown keys (e.g., `kind`) reject the entire batch with
   HTTP 400.
 - **Direct `tabledata.insertAll` vs. Logging Sink buffering:** Streaming directly to
-  `tabledata.insertAll` makes spans immediately queryable in `v_step_latency_analytics`,
-  `v_trace_waterfall`, and `v_entity_pipeline_summary` at the end of an E2E test, while the
+  `tabledata.insertAll` makes spans immediately queryable across `step_latency`,
+  `trace_waterfall`, `entity_pipeline_summary`, and self-contained `Rule 0` SQL eval queries at the end of an E2E test, while the
   `ROW_NUMBER()` deduplication CTE prevents duplicate counting across retries.
 - **Offline `terraform test` in sandboxes:** Run
   `terraform init -backend=false -plugin-dir=terraform/.terraform/providers` to initialize

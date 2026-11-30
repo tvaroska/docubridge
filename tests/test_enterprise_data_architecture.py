@@ -2849,7 +2849,7 @@ def test_multimodel_split_otel_genai_and_3tier_harness_evolve() -> None:
     assert "name" in first_wf
     assert "gen_ai_model" in first_wf
 
-    # 7. Verify BigQuery SQL Trace Evaluation (`v_step1_trace_eval` + `AI.GENERATE_TABLE`)
+    # 7. Verify BigQuery SQL Trace Evaluation (self-contained Rule 0 SQL + AI.GENERATE_TABLE)
     assert "trace_sql_evaluation" in analytics
     assert "trace_sql_evaluation" in analytics["bigquery_target"]["views"]
     sql_eval = analytics["trace_sql_evaluation"]
@@ -2866,7 +2866,7 @@ def test_multimodel_split_otel_genai_and_3tier_harness_evolve() -> None:
 
     sql_eval_resp = client.post("/v1/telemetry/sql-eval/run")
     assert sql_eval_resp.status_code == 200
-    assert sql_eval_resp.json()["view_fqn"].endswith("v_step1_trace_eval")
+    assert sql_eval_resp.json()["view_fqn"].endswith("otel_spans")
     assert client.get("/v1/telemetry/sql-eval").status_code == 200
 
 

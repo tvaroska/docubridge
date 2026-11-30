@@ -184,7 +184,7 @@ export async function runBqSqlTraceEval() {
       setCaption(
         "STAGE 5 · BIGQUERY SQL TRACE EVALUATION & SELECTIVE AI.GENERATE_TABLE COMPLETED",
         `Evaluated ${sqlEval.total_traces_evaluated || 1} traces across 5 deterministic SQL gates (${sqlEval.rule0_sql_pass_rate_pct || 100}% pass, ${sqlEval.estimated_eval_token_savings_pct || 95}% judge token savings, Rogan-Gladen θ̂ = ${((sqlEval.statistical_calibration && sqlEval.statistical_calibration.rogan_gladen_debiased_pass_rate) * 100 || 99.1).toFixed(1)}%).`,
-        "POST /v1/telemetry/sql-eval/run -> v_trace_sql_evaluation + AI.GENERATE_TABLE (gemini-4-argon)"
+        "POST /v1/telemetry/sql-eval/run -> Rule 0 SQL over otel_spans + AI.GENERATE_TABLE (gemini-4-argon)"
       );
     }
   } catch (_) {}

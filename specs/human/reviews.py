@@ -153,10 +153,9 @@ FINDINGS: tuple[FindingSpec, ...] = (
     FindingSpec(
         finding_id="Backlog (2026-11-24/25)",
         severity="med",
-        title="Open: 59 lines naming external bq-eval views, UI split & advisory paths",
+        title="Open: UI split & Day-2 advisory paths",
         body=(
-            "bq-eval view names appear in 16 files (2026-11-24 decision to remove); "
-            "duplicate demo/ vs frontend/ UIs (R2-A); Day-2 GeminiExtractor in GCP "
+            "Duplicate demo/ vs frontend/ UIs (R2-A); Day-2 GeminiExtractor in GCP "
             "skips _agent_gym hints (R5)."
         ),
         target_node="dl_trace_eval",
@@ -224,9 +223,9 @@ OPEN_CHECKS: tuple[OpenCheckSpec, ...] = (
     OpenCheckSpec(
         check_id=8,
         status="Backlog",
-        check="Decouple 59 lines naming bq-eval views + R3 live noisy-PDF N>=50..100",
-        scope="J6, J9",
-        gap="Replace hard-coded view names & measure open-loop noisy PDFs.",
+        check="R3 live noisy-PDF N>=50..100 benchmark",
+        scope="J6",
+        gap="Measure open-loop noisy PDF wrong-version, decimal, and bad-scan rates.",
         roadmap_ref="R3",
     ),
 )

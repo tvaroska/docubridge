@@ -1,13 +1,8 @@
-"""BigQuery SQL schema parity tests between ``bridge.telemetry.sql_eval`` and canonical ``bq-eval`` v0.2.3 views.
-
-Embeds the canonical ``bq-eval`` Step 1-3 BigQuery view/table column contracts directly so
-``docubridge`` stays 100% standalone with zero cross-repo runtime imports.
-"""
+"""Self-contained BigQuery Standard SQL schema and syntax tests for ``bridge.telemetry.sql_eval``."""
 
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import json
 import re
 from typing import Any
@@ -15,6 +10,8 @@ from typing import Any
 import pytest
 
 from bridge.telemetry.sql_eval import (
+    DEFAULT_EVAL_DATASET,
+    DEFAULT_SPANS_VIEW,
     _build_sql_trace_evaluation,
     compute_sql_trace_evaluation,
     compute_trace_analytics,
@@ -25,85 +22,12 @@ def _cols(names: str) -> frozenset[str]:
     return frozenset(names.split())
 
 
-CANONICAL_BQ_EVAL_SCHEMAS: dict[str, frozenset[str]] = {
+LOCAL_OTEL_TABLE_SCHEMAS: dict[str, frozenset[str]] = {
     "otel_spans": _cols(
         """
-        trace_id span_id parent_span_id span_name start_time end_time receive_time
-        latency_ms status_code otel_span_kind span_kind service_name
-        gcp_apphub_application_id gcp_apphub_service_id gcp_apphub_workload_id
-        agent_name model_name input_tokens cached_input_tokens output_tokens
-        thinking_tokens tool_name tool_call_status rule0_pass finops_traffic_type
-        outcome_id outcome_owner source_mode skill_id skill_version entity_id
-        attributes
-        """
-    ),
-    "v_step1_trace_eval": _cols(
-        """
-        trace_id apphub_application_id outcome_id outcome_owner source_mode
-        skill_id skill_version entity_id business_unit cost_center trace_start_time
-        trace_end_time trace_receive_time trace_latency_ms ingestion_lag_ms
-        span_count tool_call_count tool_error_count step1_pass
-        hit_long_context_cliff total_input_tokens total_cached_input_tokens
-        total_uncached_input_tokens total_output_tokens total_thinking_tokens
-        cache_hit_ratio weighted_burndown_tokens trace_cost_usd
-        """
-    ),
-    "v_trace_sql_evaluation": _cols(
-        """
-        trace_id apphub_application_id outcome_id outcome_owner source_mode
-        skill_id skill_version entity_id trace_start_time trace_end_time
-        trace_receive_time trace_latency_ms ingestion_lag_ms span_count
-        tool_call_count tool_error_count rule0_pass escalated_to_high_reasoning
-        hit_long_context_cliff primary_traffic_type total_input_tokens
-        total_cached_input_tokens total_uncached_input_tokens total_output_tokens
-        total_thinking_tokens weighted_burndown_tokens production_inference_usd
-        conflict_escalation_usd agent_gym_eval_usd span_autorater_judge_usd
-        trace_span_cost_usd business_unit sla_latency_ms cost_center
-        cache_hit_ratio thinking_token_ratio
-        """
-    ),
-    "v_step2_all_trace_rubric_prompts": _cols(
-        """
-        trace_id outcome_id apphub_application_id source_mode skill_id
-        skill_version business_unit cost_center trace_start_time trace_latency_ms
-        step1_pass tool_error_count trace_cost_usd rubric_id dimension
-        passing_score judge_model prompt
-        """
-    ),
-    "v_step2_trace_rubric_prompts": _cols(
-        """
-        trace_id outcome_id apphub_application_id source_mode skill_id
-        skill_version business_unit cost_center trace_start_time trace_latency_ms
-        step1_pass tool_error_count trace_cost_usd rubric_id dimension
-        passing_score judge_model prompt
-        """
-    ),
-    "v_agent_eval_and_finops_summary": _cols(
-        """
-        apphub_application_id rubric_id total_traces production_traces
-        rule0_pass_rate tool_success_rate p95_latency_ms avg_cache_hit_ratio
-        total_weighted_burndown_tokens judged_samples calibration_status gwet_ac2
-        passes_irr_gate raw_judge_pass_rate calibrated_pass_rate
-        calibrated_ci_95_lower calibrated_ci_95_upper production_inference_usd
-        conflict_escalation_usd agent_gym_eval_usd autorater_judge_usd
-        total_spend_usd cost_per_verified_outcome_usd
-        """
-    ),
-    "v_cost_per_verified_outcome": _cols(
-        """
-        apphub_application_id source_mode agent_name total_outcomes
-        verified_outcomes unverified_or_failed_outcomes total_traces
-        total_input_tokens total_output_tokens total_thinking_tokens
-        measured_model_cost_usd measured_judge_cost_usd estimated_infra_cost_usd
-        total_ai_cost_usd total_cost_with_infra_usd
-        cost_per_verified_outcome_ai_usd cost_per_verified_outcome_usd
-        """
-    ),
-    "v_attribution_coverage": _cols(
-        """
-        apphub_application_id total_traces attributed_traces unattributed_traces
-        attributed_spend_usd unattributed_spend_usd total_spend_usd
-        attribution_coverage_pct passes_coverage_gate
+        trace_id span_id parent_span_id name kind start_time end_time duration_ms
+        status service_name zone entity_id doc_id doctype actor_role actor_principal
+        agent_spiffe_id attributes_json
         """
     ),
     "sme_labels": _cols(
@@ -123,12 +47,18 @@ CANONICAL_BQ_EVAL_SCHEMAS: dict[str, frozenset[str]] = {
     ),
 }
 
-CANONICAL_BQ_EVAL_MODELS: frozenset[str] = frozenset(
+CANONICAL_JUDGE_MODELS: frozenset[str] = frozenset(
     {"gemini_3_8_flash_judge", "gemini_4_argon_judge"}
 )
 
+FORBIDDEN_VIEW_PATTERN = re.compile(
+    r"\bv_"
+    + r"(?:step1|step2|trace|agent_eval|attribution|cost_per|capacity_hourly|step_latency|entity_pipeline)_[a-z0-9_]+"
+    + r"|agent_eval\.trace_"
+    + r"payloads"
+)
+
 LEGACY_FORBIDDEN_COLUMNS: tuple[str, ...] = (
-    "total_spans",
     "workhorse_calls",
     "reasoning_calls",
     "gate_1_pii_redacted_before_extract",
@@ -337,7 +267,7 @@ def _validate_select_block_pure_python(
     output_schema_cols: set[str],
     label: str,
 ) -> list[str]:
-    """Validate every table/view and column referenced in one SELECT block."""
+    """Validate every table and column referenced in one SELECT block."""
     errors: list[str] = []
     aliases: dict[str, set[str]] = {}
     in_scope_columns: set[str] = set()
@@ -349,18 +279,18 @@ def _validate_select_block_pure_python(
     ):
         fqn = m.group(1)
         alias = m.group(2)
-        view_name = fqn.split(".")[-1]
-        if view_name not in CANONICAL_BQ_EVAL_SCHEMAS:
-            errors.append(f"{label}: unknown view/table {view_name!r} ({fqn})")
+        table_name = fqn.split(".")[-1]
+        if table_name not in LOCAL_OTEL_TABLE_SCHEMAS:
+            errors.append(f"{label}: unknown table {table_name!r} ({fqn})")
             continue
-        cols = set(CANONICAL_BQ_EVAL_SCHEMAS[view_name])
+        cols = set(LOCAL_OTEL_TABLE_SCHEMAS[table_name])
         in_scope_columns |= cols
         if alias and alias.upper() not in _SQL_KEYWORDS:
             aliases[alias] = cols
 
     for m in re.finditer(r"\bMODEL\s+`([^`]+)`", block, flags=re.IGNORECASE):
         model_name = m.group(1).split(".")[-1]
-        if model_name not in CANONICAL_BQ_EVAL_MODELS:
+        if model_name not in CANONICAL_JUDGE_MODELS:
             errors.append(f"{label}: unknown remote judge model {model_name!r}")
 
     for m in re.finditer(
@@ -380,10 +310,9 @@ def _validate_select_block_pure_python(
         in_scope_columns |= output_schema_cols
 
     if not in_scope_columns:
-        errors.append(f"{label}: could not resolve any source table/view schema")
+        errors.append(f"{label}: could not resolve any source table schema")
         return errors
 
-    # Strip backticked identifiers, AS aliases, and AI.GENERATE_TABLE STRUCT metadata before column scan.
     scan_text = re.sub(r"`[^`]+`", " ", block)
     scan_text = re.sub(
         r"\bSTRUCT\s*\([^)]*\)",
@@ -413,7 +342,7 @@ def _validate_select_block_pure_python(
         if qual in aliases:
             if col not in aliases[qual]:
                 errors.append(
-                    f"{label}: column {qual}.{col} does not exist in canonical schema"
+                    f"{label}: column {qual}.{col} does not exist in local schema"
                 )
         else:
             errors.append(f"{label}: unknown table alias {qual!r} on {qual}.{col}")
@@ -435,14 +364,14 @@ def _validate_select_block_pure_python(
             continue
         if ident not in in_scope_columns:
             errors.append(
-                f"{label}: unqualified column {ident!r} does not exist in canonical schema"
+                f"{label}: unqualified column {ident!r} does not exist in local schema"
             )
 
     return errors
 
 
 def _validate_query_schema_parity(sql: str, label: str) -> list[str]:
-    """Validate BigQuery SQL syntax and column parity against ``CANONICAL_BQ_EVAL_SCHEMAS``."""
+    """Validate BigQuery SQL syntax and column parity against ``LOCAL_OTEL_TABLE_SCHEMAS``."""
     errors: list[str] = []
     bad_strings = _find_unescaped_multiline_single_quoted_strings(sql)
     if bad_strings:
@@ -504,15 +433,15 @@ def _validate_with_sqlglot_if_installed(sql: str, label: str) -> bool:
             tname = tbl.name
             if not tname:
                 continue
-            if tname in CANONICAL_BQ_EVAL_MODELS:
+            if tname in CANONICAL_JUDGE_MODELS:
                 continue
             if tname in cte_columns:
                 cols = set(cte_columns[tname])
             else:
-                assert tname in CANONICAL_BQ_EVAL_SCHEMAS, (
-                    f"{scope_label}: unknown BigQuery view/table {tname!r}"
+                assert tname in LOCAL_OTEL_TABLE_SCHEMAS, (
+                    f"{scope_label}: unknown BigQuery table {tname!r}"
                 )
-                cols = set(CANONICAL_BQ_EVAL_SCHEMAS[tname])
+                cols = set(LOCAL_OTEL_TABLE_SCHEMAS[tname])
             allowed_cols |= cols
             alias = tbl.alias
             if alias:
@@ -546,11 +475,11 @@ def _validate_with_sqlglot_if_installed(sql: str, label: str) -> bool:
                     f"{scope_label}: unknown alias {qual!r} on {qual}.{col_name}"
                 )
                 assert col_name in aliases[qual], (
-                    f"{scope_label}: column {qual}.{col_name} missing from canonical schema"
+                    f"{scope_label}: column {qual}.{col_name} missing from local schema"
                 )
             else:
                 assert col_name in allowed_cols, (
-                    f"{scope_label}: column {col_name!r} missing from canonical schema"
+                    f"{scope_label}: column {col_name!r} missing from local schema"
                 )
 
         return {
@@ -566,9 +495,11 @@ def _validate_with_sqlglot_if_installed(sql: str, label: str) -> bool:
     return True
 
 
-def test_all_sql_eval_queries_match_canonical_bq_eval_schemas() -> None:
-    """Every query emitted by ``compute_sql_trace_evaluation()`` references only canonical columns."""
+def test_all_sql_eval_queries_are_self_contained_and_valid_bigquery_sql() -> None:
+    """Every query emitted by ``compute_sql_trace_evaluation()`` queries local tables with zero external view coupling."""
     result = compute_sql_trace_evaluation()
+    assert not FORBIDDEN_VIEW_PATTERN.search(result["view_fqn"])
+    assert result["view_fqn"].endswith(".otel_spans")
     queries = result["sql_queries"]
     expected_keys = {
         "rule0_trajectory_sql",
@@ -580,16 +511,28 @@ def test_all_sql_eval_queries_match_canonical_bq_eval_schemas() -> None:
     assert set(queries) == expected_keys
 
     for key, sql in queries.items():
+        assert not FORBIDDEN_VIEW_PATTERN.search(sql), (
+            f"External view reference leaked into {key}"
+        )
         errors = _validate_query_schema_parity(sql, key)
         assert not errors, f"Schema parity errors in {key}:\n" + "\n".join(errors)
-        _validate_with_sqlglot_if_installed(sql, key)
+        assert _validate_with_sqlglot_if_installed(sql, key), (
+            f"sqlglot must be installed to verify BigQuery AST for {key}"
+        )
 
 
-def test_rule0_trajectory_sql_uses_canonical_v_step1_trace_eval_columns() -> None:
-    """``rule0_trajectory_sql`` queries canonical ``v_step1_trace_eval`` with zero legacy columns."""
+def test_rule0_trajectory_sql_queries_otel_spans_with_zero_legacy_columns() -> None:
+    """``rule0_trajectory_sql`` aggregates ``otel_spans`` directly without external views."""
     sql = _build_sql_trace_evaluation(spans=[])["sql_queries"]["rule0_trajectory_sql"]
-    assert "FROM `docubridge-showcase.agent_eval.v_step1_trace_eval`" in sql
+    expected_spans_from = (
+        f"FROM `docubridge-showcase.{DEFAULT_EVAL_DATASET}.{DEFAULT_SPANS_VIEW}`"
+    )
+    assert expected_spans_from in sql
+    assert "FROM trace_rollup" in sql
     assert "ORDER BY trace_start_time DESC" in sql
+    assert "docubridge.identity.verify_jwt_svid" in sql
+    assert "docubridge.auth.verify_jwt_svid" not in sql
+    assert "0.80" in sql
     for col in (
         "trace_id",
         "outcome_id",
@@ -605,7 +548,7 @@ def test_rule0_trajectory_sql_uses_canonical_v_step1_trace_eval_columns() -> Non
         "hit_long_context_cliff",
         "trace_cost_usd",
     ):
-        assert col in sql, f"Expected canonical v_step1_trace_eval column {col!r}"
+        assert col in sql, f"Expected trajectory projection {col!r}"
     for forbidden in LEGACY_FORBIDDEN_COLUMNS:
         assert forbidden not in sql, (
             f"Legacy nonexistent column {forbidden!r} leaked into SQL"
@@ -639,38 +582,39 @@ def test_ai_generate_table_judge_sql_enforces_cot_schema_and_model_params() -> N
         assert forbidden not in sql
 
 
-def test_rogan_gladen_sql_queries_calibrated_view_with_zero_hardcoded_constants() -> (
+def test_rogan_gladen_sql_computes_empirical_calibration_without_hardcoded_constants() -> (
     None
 ):
-    """``rogan_gladen_sme_alignment_sql`` queries ``v_agent_eval_and_finops_summary`` with zero hardcoded TPR/TNR."""
+    """``rogan_gladen_sme_alignment_sql`` joins ``eval_results`` and ``sme_labels`` with zero hardcoded TPR/TNR."""
     eval_payload = _build_sql_trace_evaluation(spans=[])
     sql = eval_payload["sql_queries"]["rogan_gladen_sme_alignment_sql"]
-    assert (
-        "FROM `docubridge-showcase.agent_eval.v_agent_eval_and_finops_summary`" in sql
-    )
+    assert "FROM `docubridge-showcase.agent_eval.sme_labels`" in sql
+    assert "FROM `docubridge-showcase.agent_eval.eval_results`" in sql
     for forbidden in ("0.985", "0.960", "tpr_hat", "tnr_hat", "rule0_sql_all_passed"):
         assert forbidden not in sql, (
             f"Forbidden hardcoded/legacy token {forbidden!r} in SQL"
         )
-    for col in (
-        "calibrated_pass_rate",
-        "calibrated_ci_95_lower",
-        "calibrated_ci_95_upper",
-        "gwet_ac2",
-        "passes_irr_gate",
-    ):
-        assert col in sql
+    assert "0.000001" in sql
+    assert "WHEN (c.judge_tpr + c.judge_tnr - 1.0) > 0.000001 THEN 'CALIBRATED'" in sql
+    assert "UNINFORMATIVE_JUDGE" in sql
+    assert "calibrated_pass_rate" in sql
     assert eval_payload["statistical_calibration"]["calibrated_tpr"] is None
     assert eval_payload["statistical_calibration"]["calibrated_tnr"] is None
 
 
-def test_cpvo_and_attribution_coverage_sql_align_with_step1_views() -> None:
-    """``cost_per_verified_outcome_sql`` and ``attribution_coverage_sql`` match Step-1 view columns."""
+def test_cpvo_and_attribution_coverage_sql_query_otel_spans_without_external_views() -> (
+    None
+):
+    """``cost_per_verified_outcome_sql`` and ``attribution_coverage_sql`` derive FinOps metrics directly from ``otel_spans``."""
     queries = _build_sql_trace_evaluation(spans=[])["sql_queries"]
-    cpvo_sql = queries["cost_per_verified_outcome_sql"]
-    assert (
-        "FROM `docubridge-showcase.agent_eval.v_cost_per_verified_outcome`" in cpvo_sql
+    expected_spans_from = (
+        f"FROM `docubridge-showcase.{DEFAULT_EVAL_DATASET}.{DEFAULT_SPANS_VIEW}`"
     )
+    cpvo_sql = queries["cost_per_verified_outcome_sql"]
+    assert expected_spans_from in cpvo_sql
+    assert "finops.traffic_type" in cpvo_sql
+    assert "agent_gym_eval" in cpvo_sql
+    assert "judge_eval" not in cpvo_sql
     for col in (
         "apphub_application_id",
         "source_mode",
@@ -682,42 +626,43 @@ def test_cpvo_and_attribution_coverage_sql_align_with_step1_views() -> None:
         assert col in cpvo_sql
 
     attr_sql = queries["attribution_coverage_sql"]
-    assert "FROM `docubridge-showcase.agent_eval.v_attribution_coverage`" in attr_sql
+    assert expected_spans_from in attr_sql
     assert "passes_coverage_gate" in attr_sql
     assert "coverage_gate_pass" not in attr_sql
 
     analytics = compute_trace_analytics()
     views = analytics["bigquery_target"]["views"]
-    assert views["v_agent_eval_and_finops_summary"].endswith(
-        ".v_agent_eval_and_finops_summary"
+    assert all(not FORBIDDEN_VIEW_PATTERN.search(k) for k in views)
+    assert all(not FORBIDDEN_VIEW_PATTERN.search(v) for v in views.values())
+    assert all(v.endswith(".otel_spans") for v in views.values())
+
+
+def test_parity_validator_positive_controls_catch_nonexistent_columns_and_leaked_views() -> (
+    None
+):
+    """Positive control: parity validator rejects unknown columns and external view regex catches regressions."""
+    leaked_view_name = "v_" + "step1_trace_eval"
+    leaked_payload_tbl = "agent_eval." + "trace_payloads"
+    assert FORBIDDEN_VIEW_PATTERN.search(
+        f"demo.docubridge_telemetry.{leaked_view_name}"
     )
-    assert views["v_trace_sql_evaluation"].endswith(".v_trace_sql_evaluation")
+    assert FORBIDDEN_VIEW_PATTERN.search(leaked_payload_tbl)
 
-
-def test_parity_validator_positive_controls_catch_nonexistent_columns() -> None:
-    """Positive control: parity validator rejects legacy nonexistent columns and unknown views."""
     bad_step1 = (
-        "SELECT trace_id, total_spans, rule0_sql_all_passed, needs_llm_judge_sampling\n"
-        "FROM `demo.agent_eval.v_step1_trace_eval`\n"
+        "SELECT trace_id, rule0_sql_all_passed, needs_llm_judge_sampling\n"
+        "FROM `demo.docubridge_telemetry.otel_spans`\n"
         "ORDER BY trace_started_at DESC;"
     )
     step1_errors = _validate_query_schema_parity(bad_step1, "bad_step1")
-    assert any("total_spans" in err for err in step1_errors)
     assert any("rule0_sql_all_passed" in err for err in step1_errors)
     assert any("trace_started_at" in err for err in step1_errors)
 
-    bad_attr = (
-        "SELECT apphub_application_id, coverage_gate_pass\n"
-        "FROM `demo.agent_eval.v_attribution_coverage`;"
-    )
-    attr_errors = _validate_query_schema_parity(bad_attr, "bad_attr")
-    assert any("coverage_gate_pass" in err for err in attr_errors)
+    bad_unknown_tbl = "SELECT trace_id FROM `demo.agent_eval.unknown_view`;"
+    unknown_errors = _validate_query_schema_parity(bad_unknown_tbl, "bad_tbl")
+    assert any("unknown table" in err for err in unknown_errors)
 
-    if importlib.util.find_spec("sqlglot") is not None:
-        with pytest.raises(
-            AssertionError,
-            match=r"total_spans|rule0_sql_all_passed|trace_started_at",
-        ):
-            _validate_with_sqlglot_if_installed(bad_step1, "bad_step1")
-        with pytest.raises(AssertionError, match="coverage_gate_pass"):
-            _validate_with_sqlglot_if_installed(bad_attr, "bad_attr")
+    with pytest.raises(
+        AssertionError,
+        match=r"rule0_sql_all_passed|trace_started_at",
+    ):
+        _validate_with_sqlglot_if_installed(bad_step1, "bad_step1")

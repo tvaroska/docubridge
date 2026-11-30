@@ -44,7 +44,7 @@ DocuBridge runs the 5-pillar Agent Gym v1/v2 loop (`bridge/agent_gym/`):
 
 ### 2.2 Offline Algorithmic & Cost Optimization with Harness Evolve (`HaE`)
 
-DocuBridge's declarative `skills/` architecture ([skills](skills.md)), BigQuery OTLP span analytics (`bridge/telemetry.py` → `v_step_latency_analytics`), and corridor oracle (`bridge/calibration.py`) map directly to Harness Evolve's 3-layer stack:
+DocuBridge's declarative `skills/` architecture ([skills](skills.md)), BigQuery OTLP span analytics (`bridge/telemetry/` over `otel_spans`), and corridor oracle (`bridge/calibration.py`) map directly to Harness Evolve's 3-layer stack:
 
 1. **Stage 1 — `WikiSkill` on the Doctype `SKILL.md`:**
    - **Where the tokens go:** `build_response_schema()` (`bridge/extraction/gemini_schema.py`) pins the field union of the extraction's ontology slice (`slice_ontology_for_extraction`, [extraction](extraction.md)) onto the request; the prompt carries each doctype's contrastive descriptions, promoted hints and the `SKILL.md` notes. Prompt bloat shows up as `MAX_TOKENS` page-window bisections (`chunking.py`) and schema-retry turns (`RETRY_CORRECTION`, echoing up to 4,000 chars).

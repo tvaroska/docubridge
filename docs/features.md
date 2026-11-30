@@ -243,7 +243,7 @@ The build broken into named, individually-verifiable features, each pinned to it
 | ENT‑5 | Zone 6 Knowledge Catalog + SPIFFE Zero-Trust Identity | `bridge/knowledge_catalog/`, `bridge/identity.py` | Enterprise | — | 6-hop lineage graph, asymmetric `RS256`/`ES256` SPIFFE JWT-SVIDs, and OBO least-privilege intersection |
 | ENT‑6 | Calibration (Agent Gym) & Programmable Trust | `bridge/agent_gym/`, `bridge/calibration.py` | Enterprise | 5 | Two-Sided Oversight (`RSR >= 0.50`), 3-Tier evaluation gate, Programmable Trust ladder, and `SKILL.md` compilation |
 | ENT‑7 | Gemini platform Agent Registry + Agent Gateway | `bridge/agent_gym/registry_gateway.py` | Enterprise | 8,9 | 4 Registry component types (`urn:agent`, `urn:mcp`, `urn:endpoint`, `urn:skill`), `CLIENT_TO_AGENT` Model Armor/DLP, and `AGENT_TO_ANYWHERE` CEL |
-| ENT‑8 | OpenTelemetry `gen_ai.*` + BigQuery 3-Tier SQL Trace Eval | `bridge/telemetry/`, `terraform/modules/telemetry/` (`v_trace_sql_evaluation`) | Enterprise | — | 22 pipeline steps traced to Cloud Trace v2 + BigQuery `otel_spans`; 5 `Rule 0` SQL gates (`$0`), selective `AI.GENERATE_TABLE`, and Rogan-Gladen debiasing |
+| ENT‑8 | OpenTelemetry `gen_ai.*` + BigQuery 3-Tier SQL Trace Eval | `bridge/telemetry/`, `terraform/modules/telemetry/` (`otel_spans`) | Enterprise | — | 22 pipeline steps traced to Cloud Trace v2 + BigQuery `otel_spans`; 5 `Rule 0` SQL gates (`$0`), selective `AI.GENERATE_TABLE`, and Rogan-Gladen debiasing |
 
 ---
 

@@ -318,10 +318,8 @@ def compute_trace_analytics(
     entity_id: str | None = None,
     limit: int = 500,
 ) -> dict[str, Any]:
-    """Compute step latency percentiles, trace waterfall, and entity pipeline
-    summary matching the BigQuery SQL analytics views (`agent_eval.otel_spans`,
-    `agent_eval.v_step1_trace_eval`, `agent_eval.v_cost_per_verified_outcome`,
-    `agent_eval.v_attribution_coverage`)."""
+    """Compute step latency percentiles, trace waterfall, entity pipeline summary,
+    and self-contained BigQuery SQL evaluation payloads over recorded OpenTelemetry spans."""
     spans = get_recorded_spans(trace_id=trace_id, entity_id=entity_id, limit=limit)
     bq_proj, bq_ds, bq_tbl = _resolve_eval_bq_target()
     step_latency = _compute_step_latency(spans)
@@ -342,15 +340,10 @@ def compute_trace_analytics(
             "table_fqn": f"{bq_proj}.{bq_ds}.{bq_tbl}",
             "views": {
                 "otel_spans": f"{bq_proj}.{bq_ds}.{bq_tbl}",
-                "v_step1_trace_eval": f"{bq_proj}.{bq_ds}.v_step1_trace_eval",
-                "v_trace_sql_evaluation": f"{bq_proj}.{bq_ds}.v_trace_sql_evaluation",
-                "v_agent_eval_and_finops_summary": f"{bq_proj}.{bq_ds}.v_agent_eval_and_finops_summary",
-                "v_cost_per_verified_outcome": f"{bq_proj}.{bq_ds}.v_cost_per_verified_outcome",
-                "v_attribution_coverage": f"{bq_proj}.{bq_ds}.v_attribution_coverage",
-                "step_latency_analytics": f"{bq_proj}.{bq_ds}.v_step1_trace_eval",
+                "step_latency_analytics": f"{bq_proj}.{bq_ds}.{bq_tbl}",
                 "trace_waterfall": f"{bq_proj}.{bq_ds}.{bq_tbl}",
-                "entity_pipeline_summary": f"{bq_proj}.{bq_ds}.v_cost_per_verified_outcome",
-                "trace_sql_evaluation": f"{bq_proj}.{bq_ds}.v_step1_trace_eval",
+                "entity_pipeline_summary": f"{bq_proj}.{bq_ds}.{bq_tbl}",
+                "trace_sql_evaluation": f"{bq_proj}.{bq_ds}.{bq_tbl}",
             },
         },
         "finops_model_split": finops_model_split,
@@ -548,9 +541,8 @@ def _build_sql_trace_evaluation(
     bq_tbl: str = DEFAULT_SPANS_VIEW,
 ) -> dict[str, Any]:
     """Evaluate the 5 Rule 0 deterministic SQL trajectory gates over recorded spans
-    and construct the production BigQuery Standard SQL trace-evaluation queries
-    against `agent_eval.otel_spans`, `agent_eval.v_step1_trace_eval`,
-    `agent_eval.v_cost_per_verified_outcome`, and `agent_eval.v_attribution_coverage`."""
+    and construct self-contained BigQuery Standard SQL trace-evaluation queries
+    directly over the OpenTelemetry spans table and companion evaluation tables."""
     trace_groups = _group_spans_by_trace(spans)
     per_trace_evals = [
         _evaluate_trace_rule0(tid, group) for tid, group in trace_groups.items()
@@ -581,14 +573,13 @@ def _build_sql_trace_evaluation(
         else None
     )
 
-    eval_view_fqn = f"{bq_proj}.{bq_ds}.v_step1_trace_eval"
-    eval_view_alias_fqn = f"{bq_proj}.{bq_ds}.v_trace_sql_evaluation"
+    spans_fqn = f"{bq_proj}.{bq_ds}.{bq_tbl}"
     sql_queries = build_sql_trace_queries(bq_proj=bq_proj, bq_ds=bq_ds, bq_tbl=bq_tbl)
     gates_summary = _build_gates_summary(per_trace_evals, total_traces, evaluated)
 
     return {
-        "view_fqn": eval_view_fqn,
-        "view_alias_fqn": eval_view_alias_fqn,
+        "view_fqn": spans_fqn,
+        "source_fqn": spans_fqn,
         "evaluated": evaluated,
         "judge_model": "gemini-4-argon",
         "workhorse_model": "gemini-3.8-flash",
