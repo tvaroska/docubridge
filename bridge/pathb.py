@@ -39,6 +39,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from datetime import date, datetime
 
 from bridge.collect import project_ledger_entry
 from bridge.disposition import (
@@ -94,13 +98,14 @@ class PathBStep:
     terminal: bool  # ACCEPT/REJECT True; RESUBMIT/HITL/ESCALATE False
 
 
-async def step(
+async def step(  # noqa: PLR0913 - Path-B graph step inputs
     state: PathBState,
     *,
     doc_id: str,
     artifact_name: str,
     artifact: ArtifactRef | None = None,
     extractor: ExtractorLike | None = None,
+    as_of: date | datetime | None = None,
 ) -> PathBStep:
     """extract → dispose → route. One node-traversal of the Path-B graph.
 
@@ -114,7 +119,7 @@ async def step(
     )
     result = await ext.extract(artifact_name)
     signals = signals_from_result(
-        result, candidate_doctypes=list(state.candidate_doctypes)
+        result, candidate_doctypes=list(state.candidate_doctypes), as_of=as_of
     )
     verdict = dispose_signals(signals, state.thresholds)
     entry = project_ledger_entry(

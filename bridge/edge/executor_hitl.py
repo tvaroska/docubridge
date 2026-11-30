@@ -31,6 +31,9 @@ from contract.extraction import ExtractionResult
 from contract.wire import ExchangeTurn, HumanReviewResolution
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from datetime import date
+
     from bridge.edge.llm_leg import LlmLeg, LlmProjection, SessionKey
 
 logger = logging.getLogger(__name__)
@@ -93,6 +96,7 @@ class ExecutorHitlMixin:
 
     _llm_leg: LlmLeg | None
     _reviewers: frozenset[str]
+    _freshness_clock: Callable[[], date] | None
 
     def _llm_label_space(self, text: str) -> list[str] | None:
         """Resolve the deterministic doctype label space for an R4 turn (implemented by CollectExecutor)."""
@@ -185,12 +189,14 @@ class ExecutorHitlMixin:
         text = HITL_HANDOFF_TEXT + "".join(
             f" {e.doc_id} ({e.reason_code})." for e in hitl
         )
+        as_of = self._freshness_clock() if self._freshness_clock is not None else None
         signals = [
             recorded_from_result(
                 results[e.doc_id],
                 doc_id=e.doc_id,
                 source="collector",
                 candidate_doctypes=doctypes,
+                as_of=as_of,
             )
             for e in hitl
             if e.doc_id in results
@@ -206,6 +212,7 @@ class ExecutorHitlMixin:
                 seed_signals=signals,
                 seed_entries=turn.status.entries,
                 review_task_id=task_id,
+                as_of=as_of,
             )
             pending = pending_review_calls(result.events)
             projected = result.turn
@@ -334,12 +341,14 @@ class ExecutorHitlMixin:
             for t in ph.get_text_parts(message.parts if message is not None else [])
             if t and t.strip()
         )
+        as_of = self._freshness_clock() if self._freshness_clock is not None else None
         try:
             result = await self._llm_leg.run(
                 party=None,
                 context_id=context_id,
                 message=text,
                 label_space=self._llm_label_space(text),
+                as_of=as_of,
             )
         except Exception:
             logger.exception("LLM leg failed for task %s", task_id)

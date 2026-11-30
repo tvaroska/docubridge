@@ -460,10 +460,12 @@ class CollectExecutor(ExecutorHitlMixin, AgentExecutor):
 
     def _build_path_a_turn(self, message: Message) -> ExchangeTurn:
         """Schema-validate and dispose a structured Path-A extraction assertion."""
+        as_of = self._freshness_clock() if self._freshness_clock is not None else None
         return build_path_a_turn(
             message,
             candidate_doctypes_fn=self._candidate_doctypes,
             collector=self._collector,
+            as_of=as_of,
         )
 
     async def _emit_turn(

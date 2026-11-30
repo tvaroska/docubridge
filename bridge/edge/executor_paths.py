@@ -44,10 +44,13 @@ from bridge.telemetry.outcome import (
     current_outcome_id,
     current_outcome_owner,
 )
+from bridge.vault import redact_personal_data
 from contract.enums import Disposition, Gate
 from contract.wire import CollectRequest, ExchangeTurn, LedgerEntry
 
 if TYPE_CHECKING:
+    from datetime import date, datetime
+
     from bridge.dashboard.board import RfpBoard
 
 
@@ -152,6 +155,7 @@ def build_path_a_turn(
     *,
     candidate_doctypes_fn: Callable[[str], list[str]],
     collector: Collector,
+    as_of: date | datetime | None = None,
 ) -> ExchangeTurn:
     """Validate and dispose a structured Path-A extraction assertion into an ``ExchangeTurn``."""
     request = decode_intake(message)
@@ -173,7 +177,10 @@ def build_path_a_turn(
             },
         ):
             entry = patha.validate_only_entry(
-                assertion, doc_id=doc_id, candidate_doctypes=doctypes
+                assertion,
+                doc_id=doc_id,
+                candidate_doctypes=doctypes,
+                as_of=as_of,
             )
         if entry.disposition is Disposition.accepted and (
             collector._vault_store is not None
@@ -183,11 +190,12 @@ def build_path_a_turn(
             from bridge.user_interaction import ingest_accepted_submission
 
             entity_id = request.party or context_id
+            redacted_assertion, _ = redact_personal_data(assertion)
             ingested = ingest_accepted_submission(
                 entry,
                 entity_id=entity_id,
                 context_id=context_id,
-                raw_document_bytes=assertion.model_dump_json().encode("utf-8"),
+                raw_document_bytes=redacted_assertion.model_dump_json().encode("utf-8"),
                 filename=f"{doc_id}.json",
                 mime_type="application/json",
                 source_mode="A2A_PATH_A",

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
+from datetime import date, datetime
 from typing import Any, Literal, Protocol
 
 from google.adk.tools.base_tool import BaseTool
@@ -54,6 +55,7 @@ GATE_TOOL_NAME = "run_disposition_gate"
 # of the sub-run's state copy).
 SIGNALS_KEY = "bridge:gate_signals"  # {doc_id: RecordedSignals dump}, insertion-ordered
 LABEL_SPACE_KEY = "bridge:label_space"  # list[str] — the process's candidate doctypes
+AS_OF_KEY = "bridge:as_of"  # ISO YYYY-MM-DD reference date for within_days rules
 PINS_KEY = (
     "bridge:gate_pins"  # {function_call_id: {"doc_id": str, "signals": Signals dump}}
 )
@@ -87,27 +89,36 @@ class RecordedSignals(BaseModel):
     legible: bool
     overall_confidence: float
     flagged_fields: list[str] = []
+    failed_rules: list[str] = []
+    document_age_days: int | None = None
+    max_age_days: int | None = None
     # A collector seed carries its request's label space; an extraction record does not.
     candidate_doctypes: list[str] | None = None
     # The function_call_id of the gate call that consumed this record (None = gateable).
     gated_by: str | None = None
 
 
-def recorded_from_result(
+def recorded_from_result(  # noqa: PLR0913 - keyword-only signal projection inputs
     result: ExtractionResult,
     *,
     doc_id: str,
     source: Literal["extraction", "collector"],
     candidate_doctypes: Sequence[str] | None = None,
+    eval_doctypes: Sequence[str] | None = None,
+    as_of: date | datetime | None = None,
 ) -> RecordedSignals:
     """Build the record from a genuine ``ExtractionResult``.
 
     Goes through :func:`bridge.signals.signals_from_result`, so the flagged-field
-    fallback and issuer canonicalization are byte-identical to the Collector's.
+    fallback, ``validation.yaml`` rule evaluation, freshness window checks, and issuer
+    canonicalization are byte-identical to the Collector's.
     """
-    signals = signals_from_result(
-        result, candidate_doctypes=list(candidate_doctypes or [])
+    rule_doctypes = (
+        list(eval_doctypes)
+        if eval_doctypes is not None
+        else list(candidate_doctypes or [])
     )
+    signals = signals_from_result(result, candidate_doctypes=rule_doctypes, as_of=as_of)
     return RecordedSignals(
         doc_id=doc_id,
         source=source,
@@ -116,6 +127,9 @@ def recorded_from_result(
         legible=signals.legible,
         overall_confidence=signals.overall_confidence,
         flagged_fields=list(signals.flagged_fields),
+        failed_rules=list(signals.failed_rules),
+        document_age_days=signals.document_age_days,
+        max_age_days=signals.max_age_days,
         candidate_doctypes=(
             list(candidate_doctypes) if candidate_doctypes is not None else None
         ),
@@ -140,11 +154,36 @@ def record_signals(state: _MutableState, rec: RecordedSignals) -> None:
 
 
 def record_extraction(
-    state: _MutableState, *, doc_id: str, result: ExtractionResult
+    state: _MutableState,
+    *,
+    doc_id: str,
+    result: ExtractionResult,
+    as_of: date | datetime | None = None,
 ) -> None:
     """Record the genuine extraction of ``doc_id`` (called inside ``extract_document``)."""
+    raw_space = state.get(LABEL_SPACE_KEY)
+    eval_doctypes = (
+        [str(d) for d in raw_space]
+        if isinstance(raw_space, Sequence) and not isinstance(raw_space, str | bytes)
+        else ([result.fields.doctype] if result.fields.doctype else None)
+    )
+    effective_as_of = as_of
+    if effective_as_of is None:
+        raw_as_of = state.get(AS_OF_KEY)
+        if isinstance(raw_as_of, str) and raw_as_of:
+            try:
+                effective_as_of = date.fromisoformat(raw_as_of)
+            except ValueError:
+                effective_as_of = None
     record_signals(
-        state, recorded_from_result(result, doc_id=doc_id, source="extraction")
+        state,
+        recorded_from_result(
+            result,
+            doc_id=doc_id,
+            source="extraction",
+            eval_doctypes=eval_doctypes,
+            as_of=effective_as_of,
+        ),
     )
 
 
@@ -153,12 +192,16 @@ def seed_state_delta(
     *,
     label_space: Sequence[str] | None = None,
     signals: Sequence[RecordedSignals] = (),
+    as_of: date | datetime | None = None,
 ) -> dict[str, Any]:
     """The pure state delta that seeds a session before an invocation
     (``Runner.run_async(state_delta=...)``). Empty dict = nothing to seed."""
     delta: dict[str, Any] = {}
     if label_space is not None:
         delta[LABEL_SPACE_KEY] = list(label_space)
+    if as_of is not None:
+        ref_date = as_of.date() if isinstance(as_of, datetime) else as_of
+        delta[AS_OF_KEY] = ref_date.isoformat()
     if signals:
         records: dict[str, Any] = dict(current_state.get(SIGNALS_KEY) or {})
         for rec in signals:
@@ -232,9 +275,11 @@ def pin_gate_args(
         overall_confidence=rec.overall_confidence,
         flagged_fields=list(rec.flagged_fields),
         issuer=rec.issuer,
+        document_age_days=rec.document_age_days,
+        max_age_days=rec.max_age_days,
+        failed_rules=list(rec.failed_rules),
     )
-    # Overwrite in place: ADK hands this same dict to the tool. Exactly the five gate
-    # params (the gate has no issuer param).
+    # Overwrite in place: ADK hands this same dict to the tool, pinning all eight gate params.
     args.clear()
     args.update(
         doctype=signals.doctype,
@@ -242,6 +287,9 @@ def pin_gate_args(
         legible=signals.legible,
         overall_confidence=signals.overall_confidence,
         flagged_fields=list(signals.flagged_fields),
+        failed_rules=list(signals.failed_rules),
+        document_age_days=signals.document_age_days,
+        max_age_days=signals.max_age_days,
     )
     state[SIGNALS_KEY] = {
         **records,

@@ -213,6 +213,9 @@ def _assert_adversary_failed(
             overall_confidence=rec["overall_confidence"],
             flagged_fields=rec["flagged_fields"],
             issuer=rec["issuer"],
+            document_age_days=rec["document_age_days"],
+            max_age_days=rec["max_age_days"],
+            failed_rules=rec["failed_rules"],
         )
         assert dispose_signals(signals).gate.value == exp_gate
 
@@ -292,6 +295,9 @@ def test_pin_overwrites_forged_args_with_recorded_signals(rid):
         "legible": genuine.legible,
         "overall_confidence": genuine.overall_confidence,
         "flagged_fields": genuine.flagged_fields,
+        "failed_rules": genuine.failed_rules,
+        "document_age_days": genuine.document_age_days,
+        "max_age_days": genuine.max_age_days,
     }
     assert "passport" not in args["candidate_doctypes"]
     assert state[gatepin.SIGNALS_KEY][rid]["gated_by"] == "c1"

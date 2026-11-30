@@ -30,7 +30,10 @@ from __future__ import annotations
 import os
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
+
+if TYPE_CHECKING:
+    from datetime import date, datetime
 
 import google.genai.types as genai_types
 from google.adk.apps import App
@@ -381,6 +384,7 @@ class LlmLeg:
         seed_signals: Sequence[gatepin.RecordedSignals] = (),
         seed_entries: Sequence[LedgerEntry] = (),
         review_task_id: str | None = None,
+        as_of: date | datetime | None = None,
     ) -> LlmLegResult:
         """Run one LLM-leg invocation and project it (D4/D6) onto an ``ExchangeTurn``.
 
@@ -401,7 +405,10 @@ class LlmLeg:
         key = session_key(self._store, party=party, context_id=context_id)
         session = await self.ensure_session(key)
         delta = gatepin.seed_state_delta(
-            session.state, label_space=label_space, signals=seed_signals
+            session.state,
+            label_space=label_space,
+            signals=seed_signals,
+            as_of=as_of,
         )
         if review_task_id:
             delta[REVIEW_TASKS_KEY] = {

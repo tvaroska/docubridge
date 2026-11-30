@@ -284,6 +284,7 @@ class EmailProcessor:
                 signals_from_result(
                     result,
                     candidate_doctypes=list(policy.candidate_doctypes),
+                    as_of=self.board.clock(),
                 )
             )
             extracted.append((att, uri, result, verdict))

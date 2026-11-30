@@ -376,12 +376,15 @@ def dispose(  # noqa: PLR0913  # public 4-signal disposition gate contract
     )
 
 
-def run_disposition_gate(
+def run_disposition_gate(  # noqa: PLR0913 - tool-facing disposition gate parameters
     doctype: str,
     candidate_doctypes: list[str],
     legible: bool,
     overall_confidence: float,
     flagged_fields: list[str],
+    failed_rules: list[str] | None = None,
+    document_age_days: int | None = None,
+    max_age_days: int | None = None,
 ) -> dict[str, Any]:
     """Tool-facing wrapper for the disposition gate.
 
@@ -395,6 +398,9 @@ def run_disposition_gate(
         legible: Whether the document was readable.
         overall_confidence: The extraction confidence score (0.0-1.0).
         flagged_fields: List of field names flagged for review.
+        failed_rules: Declarative validation rule IDs that failed, if any.
+        document_age_days: Observed document age in days when freshness is evaluated.
+        max_age_days: Maximum allowed document age in days from validation rules.
 
     Returns:
         A dictionary with disposition, gate, reason_code, and message.
@@ -405,6 +411,9 @@ def run_disposition_gate(
         legible=legible,
         overall_confidence=overall_confidence,
         flagged_fields=flagged_fields,
+        failed_rules=failed_rules,
+        document_age_days=document_age_days,
+        max_age_days=max_age_days,
         thresholds=DEFAULT_THRESHOLDS,
     )
     return verdict.model_dump(mode="json")

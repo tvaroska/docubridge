@@ -42,7 +42,10 @@ NEVER ``agents/``.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from datetime import date, datetime
 
 from bridge.collect import project_ledger_entry
 from bridge.disposition import (
@@ -119,13 +122,14 @@ def validate_assertion(
     return result
 
 
-async def validate_only(
+async def validate_only(  # noqa: PLR0913 - public Path-A keyword contract
     assertion: dict[str, Any] | ExtractionResult,
     *,
     candidate_doctypes: list[str],
     thresholds: DispositionThresholds = DEFAULT_THRESHOLDS,
     schemas: dict[str, dict[str, Any]] | None = None,
     require_installed_schema: bool = False,
+    as_of: date | datetime | None = None,
 ) -> DispositionVerdict:
     """PATH-A: schema-validate the assertion, then dispose the asserted signals.
 
@@ -136,7 +140,9 @@ async def validate_only(
     result = validate_assertion(
         assertion, schemas=schemas, require_installed_schema=require_installed_schema
     )
-    signals = signals_from_result(result, candidate_doctypes=candidate_doctypes)
+    signals = signals_from_result(
+        result, candidate_doctypes=candidate_doctypes, as_of=as_of
+    )
     return dispose_signals(signals, thresholds)
 
 
@@ -149,6 +155,7 @@ def validate_only_entry(  # noqa: PLR0913  # public Path-A entry contract
     artifact: ArtifactRef | None = None,
     schemas: dict[str, dict[str, Any]] | None = None,
     require_installed_schema: bool = False,
+    as_of: date | datetime | None = None,
 ) -> LedgerEntry:
     """Validate + dispose a Path-A assertion into a ``LedgerEntry`` (no extraction).
 
@@ -159,7 +166,9 @@ def validate_only_entry(  # noqa: PLR0913  # public Path-A entry contract
     result = validate_assertion(
         assertion, schemas=schemas, require_installed_schema=require_installed_schema
     )
-    signals = signals_from_result(result, candidate_doctypes=candidate_doctypes)
+    signals = signals_from_result(
+        result, candidate_doctypes=candidate_doctypes, as_of=as_of
+    )
     verdict = dispose_signals(signals, thresholds)
     return project_ledger_entry(
         doc_id=doc_id, result=result, verdict=verdict, artifact=artifact
