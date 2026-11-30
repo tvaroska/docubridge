@@ -464,8 +464,13 @@ def _host_token(value: str) -> str:
     from urllib.parse import urlparse
 
     parsed = urlparse(value if "//" in value else f"//{value}")
-    host = parsed.hostname or ""
-    return f"{host}:{parsed.port}" if parsed.port is not None else host
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if (parsed.scheme in ("https", "") and port == 443) or (
+        parsed.scheme == "http" and port == 80
+    ):
+        port = None
+    return f"{host}:{port}" if port is not None else host
 
 
 def reconcile_card_host(advertised_url: str, gateway_host: str) -> str:
@@ -477,8 +482,24 @@ def reconcile_card_host(advertised_url: str, gateway_host: str) -> str:
     hack is deliberately NOT ported. The advertised host MUST equal the
     Gateway-authorized host; a mismatch raises `ValueError` naming both hosts.
     """
+    from urllib.parse import urlparse
+
+    adv_scheme = urlparse(advertised_url).scheme.lower()
+    gw_scheme = urlparse(gateway_host).scheme.lower() or "https"
+    if adv_scheme not in ("http", "https") or (
+        gw_scheme == "https" and adv_scheme != "https"
+    ):
+        raise ValueError(
+            f"peer Agent Card URL {advertised_url!r} uses disallowed scheme "
+            f"{adv_scheme!r} for Gateway host {gateway_host!r}; refusing to send."
+        )
     advertised = _host_token(advertised_url)
     authorized = _host_token(gateway_host)
+    if not advertised or not authorized:
+        raise ValueError(
+            f"peer Agent Card URL {advertised_url!r} or Gateway-authorized host "
+            f"{gateway_host!r} is missing a host; refusing to send."
+        )
     if advertised != authorized:
         raise ValueError(
             f"peer Agent Card host {advertised!r} (from {advertised_url!r}) does not "
@@ -521,9 +542,17 @@ class _AgentIdentityTransport:
         if self._sender is not None:
             self._sender(url=url, headers=headers, body=body)
             return
+        from bridge.outbound import _require_outbound_url_allowed
+
+        gw_token = _host_token(self._gateway_host).lower()
+        _require_outbound_url_allowed(
+            url, extra_hosts=frozenset({gw_token}) if gw_token else frozenset()
+        )
         import httpx
 
-        httpx.Client().post(url, headers=headers, content=body)
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(url, headers=headers, content=body)
+            resp.raise_for_status()
 
     def deliver(self, message: OutboundMessage) -> None:
         """Deliver a signed A2A envelope to a remote peer endpoint with Cloud Run OIDC credentials."""
@@ -531,6 +560,10 @@ class _AgentIdentityTransport:
         if not target_url:
             return
         url = reconcile_card_host(target_url, self._gateway_host)
+        if not url.startswith("https://"):
+            raise ValueError(
+                f"GCP Agent-Identity transport requires an https:// peer URL, got {url!r}."
+            )
         id_token = self._fetch_id_token(url)
         headers = {
             "Authorization": f"Bearer {id_token}",
@@ -593,19 +626,30 @@ class GcpA2AClient(A2AClientPort):
         id_token_fetcher: Callable[[str], str] | None = None,
     ) -> A2ASendResult:
         """Invoke canonical A2A v1.0 ``SendMessage`` with same-origin reconciliation and OIDC."""
-        from bridge.outbound import send_a2a_message
+        from bridge.outbound import _require_outbound_url_allowed, send_a2a_message
 
+        effective_gateway_host = (
+            gateway_host
+            or self._gateway_host
+            or os.environ.get(BRIDGE_GATEWAY_HOST_ENV, "")
+        ).strip()
+        gw_token = _host_token(effective_gateway_host) if effective_gateway_host else ""
+        gw_extra_hosts = frozenset({gw_token}) if gw_token else frozenset()
+        if http_client is None:
+            _require_outbound_url_allowed(endpoint_url, extra_hosts=gw_extra_hosts)
         reconciler = (
-            (lambda url: reconcile_card_host(url, gateway_host))
-            if gateway_host
+            (lambda url: reconcile_card_host(url, effective_gateway_host))
+            if effective_gateway_host
             else None
         )
         sa = (self._sa_email or os.environ.get(BRIDGE_RUNTIME_SA_EMAIL_ENV, "")).strip()
 
         def _auth_headers(target_url: str) -> dict[str, str]:
+            if not target_url.startswith("https://"):
+                return {}
             if id_token_fetcher is not None:
                 return {"Authorization": f"Bearer {id_token_fetcher(target_url)}"}
-            if http_client is None and sa and target_url.startswith("https://"):
+            if http_client is None and sa:
                 from urllib.parse import urlparse
 
                 import google.auth.transport.requests
@@ -634,6 +678,7 @@ class GcpA2AClient(A2AClientPort):
             timeout=timeout,
             url_reconciler=reconciler,
             auth_header_provider=_auth_headers,
+            extra_hosts=gw_extra_hosts,
         )
 
 

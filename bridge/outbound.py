@@ -45,12 +45,32 @@ from decimal import Decimal
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urljoin, urlparse
 
+from bridge import netguard
 from bridge.followup import FollowupEvent, Notifier
 from contract.enums import LifecycleStatus
 from contract.wire import ArtifactRef
 
 A2A_PROTOCOL_VERSION = "1.0"
 A2A_CARD_WELL_KNOWN_PATH = "/.well-known/agent-card.json"
+_OUTBOUND_ALLOWLIST_ENVS = ("BRIDGE_PUSH_ALLOWLIST", "BRIDGE_FETCH_ALLOWLIST")
+
+
+def _outbound_allowlist(extra_hosts: frozenset[str] = frozenset()) -> frozenset[str]:
+    allowed = set(extra_hosts)
+    for env_name in _OUTBOUND_ALLOWLIST_ENVS:
+        allowed.update(netguard.allowlist_from_env(env_name))
+    return frozenset(h for h in allowed if h)
+
+
+def _require_outbound_url_allowed(
+    url: str, *, extra_hosts: frozenset[str] = frozenset()
+) -> None:
+    ok, reason = netguard.url_allowed(
+        url, allowlist=_outbound_allowlist(extra_hosts=extra_hosts)
+    )
+    if not ok:
+        raise ValueError(f"outbound A2A URL {url!r} blocked by egress guard: {reason}")
+
 
 # Party-facing nudge steps. `escalated` is an INTERNAL escalation (dashboard/servicer),
 # not a party send — and max_nudges == 2 (overdue + reminder). See §2(b).
@@ -408,20 +428,26 @@ def _host_token(value: str) -> str:
 
 def reconcile_origin(target_url: str, expected_origin: str) -> str:
     """Verify a peer card's advertised RPC URL shares the expected origin scheme and host."""
+    target_scheme = urlparse(target_url).scheme.lower()
+    expected_scheme = urlparse(expected_origin).scheme.lower()
+    if target_scheme not in ("http", "https"):
+        raise ValueError(
+            f"peer Agent Card URL {target_url!r} uses unsupported scheme "
+            f"{target_scheme!r}; refusing to send."
+        )
     advertised = _host_token(target_url)
     authorized = _host_token(expected_origin)
-    if advertised and authorized and advertised != authorized:
+    if not advertised or not authorized:
+        raise ValueError(
+            f"peer Agent Card URL {target_url!r} or expected origin "
+            f"{expected_origin!r} is missing a host; refusing to send."
+        )
+    if advertised != authorized:
         raise ValueError(
             f"peer Agent Card host {advertised!r} (from {target_url!r}) does not "
             f"match expected origin host {authorized!r}; refusing to send."
         )
-    target_scheme = urlparse(target_url).scheme.lower()
-    expected_scheme = urlparse(expected_origin).scheme.lower()
-    if (
-        expected_scheme == "https"
-        and target_scheme
-        and target_scheme != expected_scheme
-    ):
+    if expected_scheme == "https" and target_scheme != expected_scheme:
         raise ValueError(
             f"peer Agent Card scheme {target_scheme!r} (from {target_url!r}) "
             f"downgrades expected {expected_scheme!r} origin; refusing to send."
@@ -575,6 +601,28 @@ def _build_card_url(endpoint_url: str) -> str:
     return f"{cleaned.rstrip('/')}{A2A_CARD_WELL_KNOWN_PATH}"
 
 
+def _reconcile_discovered_rpc_url(
+    card: dict[str, Any],
+    endpoint_url: str,
+    *,
+    http_client: _HttpClientLike | None,
+    url_reconciler: Callable[[str], str] | None,
+    extra_hosts: frozenset[str] = frozenset(),
+) -> str:
+    rpc_url = _resolve_rpc_url(card, endpoint_url)
+    if rpc_url.startswith("/") and endpoint_url.strip():
+        rpc_url = urljoin(f"{endpoint_url.rstrip('/')}/", rpc_url.lstrip("/"))
+    client_base = str(getattr(http_client, "base_url", "") or "").strip()
+    expected_origin = endpoint_url.strip() or client_base
+    if expected_origin:
+        rpc_url = reconcile_origin(rpc_url, expected_origin)
+    if url_reconciler is not None:
+        rpc_url = url_reconciler(rpc_url)
+    if http_client is None:
+        _require_outbound_url_allowed(rpc_url, extra_hosts=extra_hosts)
+    return rpc_url
+
+
 def discover_a2a_card(  # noqa: PLR0913 - public A2A discovery contract with keyword options
     endpoint_url: str,
     *,
@@ -584,9 +632,14 @@ def discover_a2a_card(  # noqa: PLR0913 - public A2A discovery contract with key
     timeout: float = 15.0,
     url_reconciler: Callable[[str], str] | None = None,
     auth_header_provider: Callable[[str], dict[str, str]] | None = None,
+    extra_hosts: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], str, str]:
     """Fetch ``/.well-known/agent-card.json``, gate on ``expected_skill``, and resolve RPC URL."""
     card_url = _build_card_url(endpoint_url)
+    if url_reconciler is not None:
+        card_url = url_reconciler(card_url)
+    if http_client is None:
+        _require_outbound_url_allowed(card_url, extra_hosts=extra_hosts)
     get_headers = _strip_outcome_baggage(dict(headers or {}))
     get_headers["A2A-Version"] = A2A_PROTOCOL_VERSION
     if auth_header_provider is not None:
@@ -613,16 +666,13 @@ def discover_a2a_card(  # noqa: PLR0913 - public A2A discovery contract with key
             f"{expected_skill!r}; advertised: {advertised}"
         )
 
-    rpc_url = _resolve_rpc_url(card, endpoint_url)
-    if rpc_url.startswith("/") and endpoint_url.strip():
-        rpc_url = urljoin(f"{endpoint_url.rstrip('/')}/", rpc_url.lstrip("/"))
-
-    client_base = str(getattr(http_client, "base_url", "") or "").strip()
-    expected_origin = endpoint_url.strip() or client_base
-    if url_reconciler is not None:
-        rpc_url = url_reconciler(rpc_url)
-    elif expected_origin and "://" in rpc_url:
-        rpc_url = reconcile_origin(rpc_url, expected_origin)
+    rpc_url = _reconcile_discovered_rpc_url(
+        card,
+        endpoint_url,
+        http_client=http_client,
+        url_reconciler=url_reconciler,
+        extra_hosts=extra_hosts,
+    )
     return card, card_url, rpc_url
 
 
@@ -735,6 +785,7 @@ def send_a2a_message(  # noqa: PLR0913 - public A2A SendMessage contract with ke
     timeout: float = 20.0,
     url_reconciler: Callable[[str], str] | None = None,
     auth_header_provider: Callable[[str], dict[str, str]] | None = None,
+    extra_hosts: frozenset[str] = frozenset(),
 ) -> A2ASendResult:
     """Discover a peer's Agent Card and send a canonical A2A v1.0 JSON-RPC ``SendMessage``."""
     card, card_url, rpc_url = discover_a2a_card(
@@ -745,6 +796,7 @@ def send_a2a_message(  # noqa: PLR0913 - public A2A SendMessage contract with ke
         timeout=timeout,
         url_reconciler=url_reconciler,
         auth_header_provider=auth_header_provider,
+        extra_hosts=extra_hosts,
     )
     rpc_body = _build_a2a_rpc_body(payload, text, context_id)
     post_headers = _strip_outcome_baggage(dict(headers or {}))
