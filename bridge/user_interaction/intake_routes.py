@@ -9,12 +9,17 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
+from pydantic import ValidationError
 
+from bridge import patha
 from bridge.agent_gym import AgentGymEngine
+from bridge.doctypes import doctype_schemas
 from bridge.identity import authorize_entity_access
 from bridge.knowledge_catalog import CatalogRole, KnowledgeCatalog
 from bridge.operational_store import OperationalStore
+from bridge.operational_store.consolidation_rules import _TIER_KEYWORDS
 from bridge.showcase.loader import demo_static_root
+from bridge.signals import dispose_signals, signals_from_result
 from bridge.telemetry.outcome import (
     close_outcome,
     current_outcome_id,
@@ -216,6 +221,186 @@ def _build_parked_intake_response(
     }
 
 
+_MAX_INTAKE_DOCUMENT_BYTES = 25 * 1024 * 1024
+_MAX_INTAKE_BASE64_CHARS = (_MAX_INTAKE_DOCUMENT_BYTES * 4) // 3 + 1024
+_EXTERNAL_INTAKE_ROLES = frozenset({"client", "carrier"})
+
+
+def _registered_intake_doctypes(
+    catalog: KnowledgeCatalog, schemas: dict[str, dict[str, Any]]
+) -> list[str]:
+    allowed: set[str] = set(schemas)
+    active_rev = catalog.get_active_ontology_revision()
+    for spec in active_rev.entities.values():
+        allowed.add(spec.entity_id)
+        allowed.update(spec.aliases)
+    if active_rev.entities:
+        for _prio, _label, keywords in _TIER_KEYWORDS:
+            allowed.update(keywords)
+        allowed.update({"submission", "claim"})
+    return sorted(allowed)
+
+
+def _decode_or_synthesize_intake_bytes(
+    body: IngestSubmissionRequest, candidate_result: ExtractionResult
+) -> tuple[bytes, str, str]:
+    if body.content_base64 is not None:
+        import base64
+        import binascii
+
+        if len(body.content_base64) > _MAX_INTAKE_BASE64_CHARS:
+            raise HTTPException(
+                status_code=413,
+                detail="Submitted document exceeds 25 MiB intake limit.",
+            )
+        try:
+            raw_bytes = base64.b64decode(body.content_base64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid content_base64 payload: {exc}",
+            ) from exc
+        if not raw_bytes:
+            raise HTTPException(
+                status_code=422,
+                detail="content_base64 decoded to empty bytes",
+            )
+        if len(raw_bytes) > _MAX_INTAKE_DOCUMENT_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="Submitted document exceeds 25 MiB intake limit.",
+            )
+        return raw_bytes, (body.filename or f"{body.doc_id}.pdf"), "application/pdf"
+
+    import json
+
+    msg_sentinel = "__bridge_intake_summary__"
+    fields_with_summary = dict(candidate_result.fields.key_fields)
+    if body.summary:
+        fields_with_summary[msg_sentinel] = body.summary
+    scrubbed_res, _ = redact_personal_data(
+        candidate_result.model_copy(
+            update={
+                "fields": candidate_result.fields.model_copy(
+                    update={"key_fields": fields_with_summary}
+                )
+            }
+        )
+    )
+    scrubbed_fields = dict(scrubbed_res.fields.key_fields)
+    scrubbed_summary = (
+        scrubbed_fields.pop(msg_sentinel, body.summary)
+        if body.summary
+        else body.summary
+    )
+    scrubbed_payload = body.model_dump(mode="json", exclude={"content_base64"})
+    scrubbed_payload["key_fields"] = scrubbed_fields
+    scrubbed_payload["source_anchors"] = {
+        k: v.model_dump(mode="json")
+        for k, v in scrubbed_res.fields.source_anchors.items()
+    }
+    scrubbed_payload["summary"] = scrubbed_summary
+    return (
+        json.dumps(scrubbed_payload, sort_keys=True).encode("utf-8"),
+        (body.filename or f"{body.doc_id}.json"),
+        "application/json",
+    )
+
+
+def _resolve_intake_disposition(
+    status: str,
+    *,
+    is_external: bool,
+    verdict_disp: Disposition,
+    verdict_gate: Gate,
+    verdict_reason: str | None,
+) -> tuple[Disposition, Gate, str | None]:
+    if status == "rejected":
+        return Disposition.rejected, Gate.unsupported, "caller_rejected"
+    if status in ("parked", "pending"):
+        if verdict_disp is Disposition.rejected and is_external:
+            return Disposition.rejected, verdict_gate, verdict_reason
+        reason = verdict_reason if verdict_disp is not Disposition.accepted else None
+        return Disposition.pending, Gate.hitl_review, reason
+    if verdict_disp is not Disposition.accepted:
+        return verdict_disp, verdict_gate, verdict_reason
+    return Disposition.accepted, Gate.auto_approve, None
+
+
+def _build_intake_candidate_and_entry(
+    body: IngestSubmissionRequest,
+    *,
+    catalog: KnowledgeCatalog,
+    is_external: bool,
+    rec_at: datetime,
+) -> tuple[ExtractionResult, LedgerEntry, bool]:
+    raw_fields = {k: str(v) for k, v in body.key_fields.items()}
+    candidate_result = ExtractionResult(
+        fields=ExtractionFields(
+            doctype=body.doctype,
+            issuer=body.issuer,
+            key_fields=raw_fields,
+            source_anchors=body.source_anchors,
+        ),
+        legible=True,
+        overall_confidence=body.confidence,
+    )
+    schemas = doctype_schemas()
+    if is_external:
+        try:
+            patha.validate_assertion(candidate_result, schemas=schemas)
+        except ValidationError as exc:
+            rejected = LedgerEntry(
+                doc_id=body.doc_id,
+                doctype=body.doctype,
+                issuer=body.issuer,
+                disposition=Disposition.rejected,
+                gate=Gate.unsupported,
+                reason_code="schema_invalid",
+                overall_confidence=body.confidence,
+                message=(
+                    "The structured intake submission failed schema validation "
+                    f"and was rejected before disposition: {exc.error_count()} error(s)."
+                ),
+                key_fields=raw_fields,
+                source_anchors=body.source_anchors,
+                recorded_at=rec_at,
+                effective_from=body.effective_from,
+            )
+            return candidate_result, rejected, True
+
+    registered_doctypes = _registered_intake_doctypes(catalog, schemas)
+    gate_verdict = dispose_signals(
+        signals_from_result(
+            candidate_result,
+            candidate_doctypes=registered_doctypes,
+            as_of=rec_at.date(),
+        )
+    )
+    disp, gate, reason_code = _resolve_intake_disposition(
+        body.status,
+        is_external=is_external,
+        verdict_disp=gate_verdict.disposition,
+        verdict_gate=gate_verdict.gate,
+        verdict_reason=gate_verdict.reason_code,
+    )
+    entry = LedgerEntry(
+        doc_id=body.doc_id,
+        doctype=body.doctype,
+        issuer=body.issuer,
+        disposition=disp,
+        gate=gate,
+        reason_code=reason_code,
+        overall_confidence=body.confidence,
+        message=body.summary,
+        key_fields=raw_fields,
+        source_anchors=body.source_anchors,
+        recorded_at=rec_at,
+        effective_from=body.effective_from,
+    )
+    return candidate_result, entry, False
+
+
 def register_intake_and_demo_routes(  # noqa: PLR0913 - public FastAPI route registrar
     router: APIRouter,
     *,
@@ -248,57 +433,25 @@ def register_intake_and_demo_routes(  # noqa: PLR0913 - public FastAPI route reg
             outcome_id = current_outcome_id() or start_outcome(
                 owner=compound.user.subject
             )
-            rec_at = body.recorded_at or datetime.now(UTC)
-            initial_disp = (
-                Disposition.pending
-                if body.status in ("parked", "pending")
-                else Disposition(body.status)
+            is_external = compound.user.role in _EXTERNAL_INTAKE_ROLES
+            rec_at = (
+                datetime.now(UTC)
+                if is_external
+                else (body.recorded_at or datetime.now(UTC))
             )
-            initial_gate = (
-                Gate.hitl_review
-                if initial_disp == Disposition.pending
-                else Gate.auto_approve
+            candidate_result, entry, schema_failed = _build_intake_candidate_and_entry(
+                body,
+                catalog=catalog,
+                is_external=is_external,
+                rec_at=rec_at,
             )
-            entry = LedgerEntry(
-                doc_id=body.doc_id,
-                doctype=body.doctype,
-                issuer=body.issuer,
-                disposition=initial_disp,
-                gate=initial_gate,
-                overall_confidence=body.confidence,
-                message=body.summary,
-                key_fields={k: str(v) for k, v in body.key_fields.items()},
-                source_anchors=body.source_anchors,
-                recorded_at=rec_at,
-                effective_from=body.effective_from,
+            if schema_failed:
+                return _build_parked_intake_response(
+                    entry, outcome_id=outcome_id, entity_id=body.entity_id
+                )
+            raw_bytes, resolved_filename, resolved_mime = (
+                _decode_or_synthesize_intake_bytes(body, candidate_result)
             )
-            if body.content_base64 is not None:
-                import base64
-                import binascii
-
-                try:
-                    raw_bytes = base64.b64decode(body.content_base64, validate=True)
-                except (binascii.Error, ValueError) as exc:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=f"Invalid content_base64 payload: {exc}",
-                    ) from exc
-                if not raw_bytes:
-                    raise HTTPException(
-                        status_code=422,
-                        detail="content_base64 decoded to empty bytes",
-                    )
-                resolved_filename = body.filename or f"{body.doc_id}.pdf"
-                resolved_mime = "application/pdf"
-            else:
-                import json
-
-                raw_bytes = json.dumps(
-                    body.model_dump(mode="json", exclude={"content_base64"}),
-                    sort_keys=True,
-                ).encode("utf-8")
-                resolved_filename = body.filename or f"{body.doc_id}.json"
-                resolved_mime = "application/json"
             try:
                 res = ingest_accepted_submission(
                     entry,

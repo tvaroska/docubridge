@@ -42,7 +42,9 @@ from bridge.telemetry import (
 from bridge.telemetry.outcome import inject_outcome_headers, without_outcome_baggage
 from bridge.telemetry.payload_log import emit_trace_payload_log
 from bridge.user_interaction.surfaces import ingest_accepted_submission
-from bridge.vault import VaultImmutabilityError
+from bridge.vault import VaultImmutabilityError, redact_personal_data
+from contract.enums import Disposition
+from contract.extraction import ExtractionResult
 from contract.scenario import ScenarioManifest
 from contract.wire import ArtifactRef, LedgerEntry
 
@@ -342,12 +344,18 @@ def request_a2a_payoff(
         ) from exc
     schema_ms = max(1, int((time.monotonic() - schema_t0) * 1000))
 
-    raw_json_bytes = json.dumps(assertion_raw, sort_keys=True).encode("utf-8")
+    redacted_assertion, _ = redact_personal_data(
+        ExtractionResult.model_validate(assertion_raw)
+    )
+    raw_json_bytes = json.dumps(
+        redacted_assertion.model_dump(mode="json"), sort_keys=True
+    ).encode("utf-8")
     conv_map = ctx.state.setdefault("_conversation_context_ids", {})
     context_id = conv_map.setdefault("a2a", f"ctx-a2a-{manifest.id}")
     doc_ver_map = ctx.state.setdefault("_doc_versions", {})
     ver_key = f"{context_id}:{doc_id}"
     doc_version = int(doc_ver_map.get(ver_key, 0))
+    ingest_vault_uri = ""
 
     with trace_step(
         "docubridge.collab.a2a_path_a_payoff",
@@ -374,43 +382,47 @@ def request_a2a_payoff(
             "finops.traffic_type": "production_inference",
         },
     ):
-        while True:
-            doc_version += 1
-            doc_ver_map[ver_key] = doc_version
-            try:
-                ingest_res = ingest_accepted_submission(
-                    entry,
-                    entity_id=ctx.entity_id,
-                    context_id=context_id,
-                    version=doc_version,
-                    raw_document_bytes=raw_json_bytes,
-                    filename=f"{doc_id}.json",
-                    operational_store=ctx.store,
-                    knowledge_catalog=ctx.catalog,
-                    agent_gym=ctx.gym,
-                    input_tokens=0,
-                    output_tokens=0,
-                    thinking_tokens=0,
-                    source_mode="A2A_PATH_A",
-                )
-                break
-            except VaultImmutabilityError:
-                if doc_version >= 100:
-                    raise
+        if entry.disposition is Disposition.accepted:
+            while True:
+                doc_version += 1
+                doc_ver_map[ver_key] = doc_version
+                try:
+                    ingest_res = ingest_accepted_submission(
+                        entry,
+                        entity_id=ctx.entity_id,
+                        context_id=context_id,
+                        version=doc_version,
+                        raw_document_bytes=raw_json_bytes,
+                        filename=f"{doc_id}.json",
+                        operational_store=ctx.store,
+                        knowledge_catalog=ctx.catalog,
+                        agent_gym=ctx.gym,
+                        input_tokens=0,
+                        output_tokens=0,
+                        thinking_tokens=0,
+                        source_mode="A2A_PATH_A",
+                    )
+                    entry = ingest_res.entry
+                    ingest_vault_uri = ingest_res.vault_record.vault_uri
+                    break
+                except VaultImmutabilityError:
+                    if doc_version >= 100:
+                        raise
 
-    _record_a2a_payoff_in_state(
-        ctx,
-        spec,
-        _PayoffStateUpdate(
-            entry=entry,
-            ingest_vault_uri=ingest_res.vault_record.vault_uri,
-            raw_sha256=hashlib.sha256(raw_json_bytes).hexdigest(),
-            counterparty_spiffe=counterparty_spiffe,
-            a2a_ms=a2a_ms,
-            schema_ms=schema_ms,
-            used_live=used_live,
-        ),
-    )
+    if entry.disposition is Disposition.accepted:
+        _record_a2a_payoff_in_state(
+            ctx,
+            spec,
+            _PayoffStateUpdate(
+                entry=entry,
+                ingest_vault_uri=ingest_vault_uri,
+                raw_sha256=hashlib.sha256(raw_json_bytes).hexdigest(),
+                counterparty_spiffe=counterparty_spiffe,
+                a2a_ms=a2a_ms,
+                schema_ms=schema_ms,
+                used_live=used_live,
+            ),
+        )
     return engine.state(scenario_id).payload
 
 

@@ -8,7 +8,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from bridge.agent_gym import AgentGymEngine, agent_gym_from_env
+from bridge.agent_gym import AgentGymEngine, TrustAutonomyLevel, agent_gym_from_env
+from bridge.agent_gym.models import issuer_matches_pattern
 from bridge.extraction.derivations import apply_field_derivations
 from bridge.identity import (
     UserPrincipal,
@@ -32,6 +33,7 @@ from bridge.operational_store import (
     UnderwriterView,
     operational_store_from_env,
 )
+from bridge.signals import dispose_signals, signals_from_result
 from bridge.telemetry import trace_step
 from bridge.user_interaction.auth import (
     _DEFAULT_VIEW_BY_ROLE,
@@ -48,7 +50,7 @@ from bridge.vault import (
     vault_from_env,
 )
 from contract.enums import Disposition, Gate
-from contract.extraction import ExtractionFields, ExtractionResult
+from contract.extraction import ExtractionFields, ExtractionResult, review_path
 from contract.wire import LedgerEntry
 
 
@@ -524,9 +526,65 @@ def _redact_and_apply_gym_derivations(
     applied_hint_ids = list(applied_rules)
     if derived_fields.key_fields != normalized_entry.key_fields or applied_hint_ids:
         update_payload: dict[str, Any] = {"key_fields": dict(derived_fields.key_fields)}
-        if applied_hint_ids and normalized_entry.disposition == Disposition.pending:
-            update_payload["disposition"] = Disposition.accepted
-            update_payload["gate"] = Gate.auto_approve
+        if (
+            applied_hint_ids
+            and normalized_entry.disposition == Disposition.pending
+            and normalized_entry.gate == Gate.hitl_review
+            and normalized_entry.reason_code != "illegible"
+        ):
+            matching_policies = [
+                p
+                for p in gym.list_trust_policies()
+                if p.doctype == normalized_entry.doctype
+                and issuer_matches_pattern(
+                    normalized_entry.issuer or "", p.issuer_pattern
+                )
+            ]
+            in_shadow_mode = any(
+                p.autonomy_level == TrustAutonomyLevel.SHADOW_MODE
+                for p in matching_policies
+            )
+            hinted_paths = {
+                path_variant
+                for h in hints
+                if h.rule_id in applied_hint_ids and h.field_path
+                for path_variant in (
+                    h.field_path,
+                    review_path(h.field_path, derived_fields),
+                )
+            }
+            unresolved_reviews = [
+                fr
+                for fr in normalized_entry.field_reviews
+                if review_path(fr.path, derived_fields) not in hinted_paths
+            ]
+            remaining_flagged = [
+                review_path(fr.path, derived_fields) for fr in unresolved_reviews
+            ]
+            recheck_verdict = dispose_signals(
+                signals_from_result(
+                    ExtractionResult(
+                        fields=derived_fields,
+                        legible=True,
+                        overall_confidence=(
+                            normalized_entry.overall_confidence
+                            if normalized_entry.overall_confidence is not None
+                            else 0.0
+                        ),
+                        flagged_fields=remaining_flagged,
+                    ),
+                    candidate_doctypes=[normalized_entry.doctype],
+                    as_of=normalized_entry.recorded_at,
+                )
+            )
+            if (
+                not in_shadow_mode
+                and recheck_verdict.disposition is Disposition.accepted
+            ):
+                update_payload["disposition"] = Disposition.accepted
+                update_payload["gate"] = Gate.auto_approve
+                update_payload["reason_code"] = None
+                update_payload["field_reviews"] = unresolved_reviews
         normalized_entry = normalized_entry.model_copy(update=update_payload)
     return normalized_entry, applied_hint_ids
 
