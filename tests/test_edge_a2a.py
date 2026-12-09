@@ -992,3 +992,30 @@ async def test_hybrid_resolution_part_without_pending_review_refused():
             async for _ev in client.send_message(SendMessageRequest(message=msg)):
                 pass
     assert llm.call_count == 0
+
+
+async def test_executor_cleans_up_task_outcomes_on_failed_and_hitl_turns() -> None:
+    """P16-9: failed LLM leg and HITL handoff turns clean _task_outcomes/_caller_owned_tasks."""
+    executor = CollectExecutor(collector=Collector(FixtureExtractor()))
+    llm = ScriptedLlm(max_calls=0)
+    app = _fixture_app("hybrid", llm, executor)
+    async with _client(app) as (_hc, client):
+        # 1. Text-only LLM leg failure -> FAILED, tracking maps cleaned
+        _events, failed_task = await _send_parts(
+            client, [ph.new_text_part("delete bill.pdf")]
+        )
+        assert failed_task.status.state == TaskState.TASK_STATE_FAILED
+        assert not executor._task_outcomes
+        assert not executor._caller_owned_tasks
+
+        # 2. HITL handoff failure -> FAILED, tracking maps cleaned
+        task_id2, _events2 = await _send(
+            client,
+            "address-proof",
+            [("bill-aquautil-clear", "images/bill-aquautil-clear.svg")],
+        )
+        assert task_id2 is not None
+        hitl_failed = await client.get_task(GetTaskRequest(id=task_id2))
+        assert hitl_failed.status.state == TaskState.TASK_STATE_FAILED
+        assert not executor._task_outcomes
+        assert not executor._caller_owned_tasks

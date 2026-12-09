@@ -106,6 +106,26 @@ class ExecutorHitlMixin:
         """Map an ExchangeTurn to an A2A TaskState (implemented by CollectExecutor)."""
         raise NotImplementedError
 
+    def _mark_task_paused(self, context: RequestContext) -> None:
+        """Record a task as validly paused on ``INPUT_REQUIRED``."""
+        raise NotImplementedError
+
+    def _clear_task_paused(self, context: RequestContext) -> None:
+        """Clear paused-task tracking once a task resumes or finishes."""
+        raise NotImplementedError
+
+    def _finalize_completed_outcome(
+        self, context: RequestContext, turn: ExchangeTurn
+    ) -> None:
+        """Finalize and clean up outcome state for a completed turn."""
+        raise NotImplementedError
+
+    def _finalize_failed_outcome(
+        self, context: RequestContext, *, subject: str | None = None
+    ) -> None:
+        """Finalize and clean up outcome state for a failed turn."""
+        raise NotImplementedError
+
     async def _has_pending_review(self, context: RequestContext) -> bool:
         """Whether the task holds an unanswered ``request_human_review`` call parked
         on it (the G guard / R6 resume session read; hybrid mode only)."""
@@ -218,12 +238,18 @@ class ExecutorHitlMixin:
             projected = result.turn
         except Exception:
             logger.exception("HITL handoff failed for task %s", task_id)
-            pending = []
+            await updater.add_artifact(
+                encode_exchange_turn(turn), name="exchange_turn", last_chunk=True
+            )
+            self._finalize_failed_outcome(context, subject=turn.context_id)
+            await updater.failed(message=_text_message(LLM_FAILED_TEXT, context_id))
+            return
 
         if not pending or projected is None:
             await updater.add_artifact(
                 encode_exchange_turn(turn), name="exchange_turn", last_chunk=True
             )
+            self._finalize_completed_outcome(context, turn)
             await updater.complete(message=status_message_for(turn))
             return
 
@@ -235,11 +261,12 @@ class ExecutorHitlMixin:
             "session_id": result.key.session_id,
             "call_ids": list(pending),
         }
-        await self._park(updater, context_id, pending[0], session)
+        await self._park(updater, context, context_id, pending[0], session)
 
     async def _park(
         self,
         updater: TaskUpdater,
+        context: RequestContext,
         context_id: str,
         next_call_id: str,
         session: dict[str, Any],
@@ -258,6 +285,7 @@ class ExecutorHitlMixin:
                 META_REVIEW_SESSION: session,
             },
         )
+        self._mark_task_paused(context)
 
     async def _execute_resume_review(
         self,
@@ -270,6 +298,7 @@ class ExecutorHitlMixin:
         if self._llm_leg is None:
             raise RuntimeError("LLM leg is not bound")
         task_id, context_id = _require_context_ids(context)
+        self._clear_task_paused(context)
         updater = TaskUpdater(event_queue, task_id, context_id)
         await updater.update_status(
             TaskState.TASK_STATE_WORKING,
@@ -287,6 +316,7 @@ class ExecutorHitlMixin:
             )
         except Exception:
             logger.exception("HITL resume failed for task %s", task_id)
+            self._finalize_failed_outcome(context, subject=context_id)
             await updater.failed(message=_text_message(LLM_FAILED_TEXT, context_id))
             return
 
@@ -303,7 +333,7 @@ class ExecutorHitlMixin:
                 "session_id": scope.key.session_id,
                 "call_ids": list(review.call_ids),
             }
-            await self._park(updater, context_id, review.pending[0], session)
+            await self._park(updater, context, context_id, review.pending[0], session)
             return
         resolved = review.resolved.get(resolution.call_id)
         status_message = _text_message(
@@ -312,7 +342,15 @@ class ExecutorHitlMixin:
             reason_code=resolved.reason_code if resolved is not None else None,
         )
         state = self._status_for(review.turn)
-        await updater.update_status(state, message=status_message)
+        if state == TaskState.TASK_STATE_COMPLETED:
+            self._finalize_completed_outcome(context, review.turn)
+            await updater.update_status(state, message=status_message)
+        elif state == TaskState.TASK_STATE_INPUT_REQUIRED:
+            await updater.update_status(state, message=status_message)
+            self._mark_task_paused(context)
+        else:
+            self._finalize_failed_outcome(context, subject=review.turn.context_id)
+            await updater.update_status(state, message=status_message)
 
     async def _execute_llm_leg(
         self, context: RequestContext, event_queue: EventQueue, message: Message | None
@@ -352,6 +390,7 @@ class ExecutorHitlMixin:
             )
         except Exception:
             logger.exception("LLM leg failed for task %s", task_id)
+            self._finalize_failed_outcome(context, subject=context_id)
             await updater.failed(message=_text_message(LLM_FAILED_TEXT, context_id))
             return
 
@@ -365,8 +404,13 @@ class ExecutorHitlMixin:
         status_message = _text_message(status_text, context_id, reason_code=reason_code)
         state = self._status_for(turn)
         if state == TaskState.TASK_STATE_COMPLETED:
+            self._finalize_completed_outcome(context, turn)
             await updater.complete(message=status_message)
+        elif state == TaskState.TASK_STATE_INPUT_REQUIRED:
+            await updater.update_status(state, message=status_message)
+            self._mark_task_paused(context)
         else:
+            self._finalize_failed_outcome(context, subject=turn.context_id)
             await updater.update_status(state, message=status_message)
 
 

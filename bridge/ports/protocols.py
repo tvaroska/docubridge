@@ -1,7 +1,7 @@
 """Port ABCs (Hexagonal Ports & Adapters) across all 14 managed-service boundaries."""
 
 import abc
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from .port import Port
@@ -178,6 +178,11 @@ class A2AClientPort(PortABC):
         headers: dict[str, str] | None = None,
         http_client: object = None,
         timeout: float = 20.0,
+        idempotency_key: str | None = None,
+        message_id: str | None = None,
+        max_attempts: int = 3,
+        retry_delay_s: float = 0.05,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> "A2ASendResult":
         """Discover a peer Agent Card and invoke canonical A2A v1.0 JSON-RPC ``SendMessage``."""
         raise NotImplementedError

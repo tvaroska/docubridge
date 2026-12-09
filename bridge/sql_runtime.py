@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 DEFAULT_OP_TIMEOUT_S = 30.0
 IAM_AUTH_ENV = "BRIDGE_DB_IAM_AUTH"
+_LOG = logging.getLogger(__name__)
 
 
 def is_iam_auth_enabled() -> bool:
@@ -146,6 +147,11 @@ class DsnSqlRuntime:
             return fut.result(timeout=timeout_s)
         except TimeoutError:
             fut.cancel()
+            _LOG.warning(
+                "SQL runtime operation timed out after %.2fs (thread=%s)",
+                timeout_s,
+                self.thread.name,
+            )
             raise
 
     def dispose_and_stop(self, *, timeout_s: float = DEFAULT_OP_TIMEOUT_S) -> None:
@@ -241,4 +247,13 @@ def _shutdown_all_runtimes() -> None:
         rt.dispose_and_stop(timeout_s=5.0)
 
 
+def _reset_runtimes_in_child() -> None:
+    """Reset inherited lock and runtime registry in forked child processes."""
+    global _REGISTRY_LOCK
+    _REGISTRY_LOCK = threading.Lock()
+    _RUNTIMES.clear()
+
+
 atexit.register(_shutdown_all_runtimes)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_runtimes_in_child)

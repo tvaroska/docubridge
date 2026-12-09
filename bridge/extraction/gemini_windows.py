@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Sequence
 from typing import Any, Protocol
 
 from bridge.extraction.chunking import (
@@ -44,6 +45,8 @@ class GeminiWindowMixin:
     _max_windows: int
     _chunk_concurrency: int
     _log: logging.Logger
+    _agent_gym: object
+    last_pinned_ontology_revision_id: str
 
     async def _call(
         self, client: _GenAiClientLike, contents: list[object], config: dict[str, Any]
@@ -227,6 +230,28 @@ class GeminiWindowMixin:
         parts = await _gather_ordered([run(a, b) for a, b in windows], windows, label)
         return merge_window_results([part for chunk in parts for part in chunk])
 
+    def _finalize_result(
+        self,
+        result: ExtractionResult,
+        *,
+        requested_fields: Sequence[str] | None = None,
+        ontology_revision: str | None = None,
+        revision: object = None,
+    ) -> ExtractionResult:
+        """Apply Stage-B deterministic derivations and matching Agent Gym hints."""
+        from bridge.extraction.derivations import apply_result_derivations
+
+        active_hints = _resolve_scoped_hints(self._agent_gym, result)
+        rev_id = ontology_revision or (
+            self.last_pinned_ontology_revision_id if revision is not None else None
+        )
+        return apply_result_derivations(
+            result,
+            active_hints=active_hints,
+            requested_fields=requested_fields,
+            ontology_revision_id=rev_id,
+        )
+
 
 async def _gather_ordered[T](
     coros: list[Coroutine[Any, Any, T]],
@@ -276,8 +301,68 @@ def _leaves(group: BaseExceptionGroup) -> list[BaseException]:
     return out
 
 
+class _SpanLike(Protocol):
+    def set_attribute(self, key: str, value: int) -> object: ...
+
+
+def _record_usage_attributes(span: _SpanLike, response: object) -> None:
+    """Copy Gemini response ``usage_metadata`` token counts onto the active OTel span."""
+    usage = getattr(response, "usage_metadata", None)
+    if usage is None:
+        return
+    in_tok = getattr(usage, "prompt_token_count", None)
+    out_tok = getattr(usage, "candidates_token_count", None)
+    tot_tok = getattr(usage, "total_token_count", None)
+    cached_tok = getattr(usage, "cached_content_token_count", None)
+    thoughts_tok = getattr(usage, "thoughts_token_count", None)
+    if in_tok is not None:
+        span.set_attribute("gen_ai.usage.input_tokens", int(in_tok))
+    if out_tok is not None:
+        span.set_attribute("gen_ai.usage.output_tokens", int(out_tok))
+    if tot_tok is not None:
+        span.set_attribute("gen_ai.usage.total_tokens", int(tot_tok))
+    if cached_tok is not None:
+        span.set_attribute("gen_ai.usage.cached_tokens", int(cached_tok))
+        span.set_attribute("gen_ai.usage.cache_read.input_tokens", int(cached_tok))
+    if thoughts_tok is not None:
+        span.set_attribute("gen_ai.usage.reasoning.output_tokens", int(thoughts_tok))
+
+
+def _resolve_scoped_hints(agent_gym: object, result: ExtractionResult) -> list[object]:
+    """Resolve Agent Gym hints scoped by ``doctype`` and ``issuer`` when supported."""
+    get_hints = getattr(agent_gym, "get_extraction_hints", None)
+    if not callable(get_hints):
+        return []
+    try:
+        params: dict[str, inspect.Parameter] = dict(
+            inspect.signature(get_hints).parameters
+        )
+    except (TypeError, ValueError):
+        params = {}
+    accepts_scope = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ) or all(
+        (p := params.get(name)) is not None
+        and p.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        for name in ("doctype", "issuer")
+    )
+    if accepts_scope:
+        return list(
+            get_hints(
+                doctype=result.fields.doctype,
+                issuer=result.fields.issuer or "",
+            )
+        )
+    return list(get_hints())
+
+
 __all__ = [
     "GeminiWindowMixin",
     "_gather_ordered",
     "_leaves",
+    "_record_usage_attributes",
 ]

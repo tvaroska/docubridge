@@ -951,3 +951,30 @@ async def test_finalize_result_does_not_swallow_hints_type_error():
     )
     with pytest.raises(TypeError, match="internal gym bug"):
         await extractor.extract("gov-id-clean")
+
+
+async def test_call_timeout_raises_timeout_error_promptly():
+    """A stalled generate_content thread raises TimeoutError instead of hanging."""
+    import threading
+
+    gate = threading.Event()
+
+    class _SlowClient:
+        class _Models:
+            def generate_content(self, *, model, contents, config):
+                gate.wait(timeout=5.0)
+                return _FakeResponse(_CANNED_GOV_ID)
+
+        def __init__(self) -> None:
+            self.models = self._Models()
+
+    extractor = GeminiExtractor(
+        client=_SlowClient(),
+        resolver=lambda name: (b"<svg/>", "image/svg+xml"),
+        call_timeout_s=0.05,
+    )
+    try:
+        with pytest.raises(TimeoutError, match="timed out"):
+            await extractor.extract("gov-id-clean")
+    finally:
+        gate.set()

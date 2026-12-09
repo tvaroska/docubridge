@@ -112,6 +112,25 @@ async def test_terminal_retry_skips_non_terminal_write(caplog):
     assert not caplog.records  # nothing logged for a non-terminal write
 
 
+async def test_terminal_retry_retries_input_required_state(caplog):
+    """INPUT_REQUIRED parks are durable boundaries and retry with backoff."""
+    from a2a.types import Task, TaskState, TaskStatus
+
+    inner = _FakeInner(fail_times=1)
+    store = _TerminalRetryTaskStore(inner, attempts=3, retry_delay_s=0.005)
+    parked = Task(
+        id="t-ir",
+        context_id="c-ir",
+        status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="bridge.ports.gcp"):
+        await store.save(parked, context=None)
+
+    assert inner.save_calls == 2
+    assert any("save failed" in r.getMessage() for r in caplog.records)
+
+
 async def test_retry_wrapper_delegates_other_methods():
     """get/delete/list delegate straight through to the inner store."""
     inner = _FakeInner()

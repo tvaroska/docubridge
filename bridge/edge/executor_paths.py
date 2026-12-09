@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from typing import TYPE_CHECKING
 
 from a2a.server.agent_execution import RequestContext
@@ -234,13 +234,16 @@ def finalize_completed_turn_outcome(
     context: RequestContext,
     turn: ExchangeTurn,
     *,
-    caller_owned_tasks: set[str],
-    task_outcomes: dict[str, str],
+    caller_owned_tasks: MutableMapping[str, None] | set[str],
+    task_outcomes: MutableMapping[str, str],
 ) -> None:
     """Close telemetry outcome for edge-owned tasks upon ``TASK_STATE_COMPLETED``."""
     cid = context.context_id or context.task_id or "a2a-task"
     caller_owned = cid in caller_owned_tasks
-    caller_owned_tasks.discard(cid)
+    if isinstance(caller_owned_tasks, set):
+        caller_owned_tasks.discard(cid)
+    else:
+        caller_owned_tasks.pop(cid, None)
     outcome_id = task_outcomes.pop(cid, None) or current_outcome_id() or f"out_{cid}"
     if caller_owned:
         return

@@ -97,6 +97,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -119,13 +120,18 @@ from bridge.extraction.chunking import (
 from bridge.extraction.chunking import (
     merge_window_results as merge_window_results,
 )
-from bridge.extraction.derivations import apply_result_derivations
 from bridge.extraction.docai import build_ocr_context
+from bridge.extraction.gemini_schema import (
+    CALL_TIMEOUT_ENV as CALL_TIMEOUT_ENV,
+)
 from bridge.extraction.gemini_schema import (
     CHUNK_CONCURRENCY_ENV as CHUNK_CONCURRENCY_ENV,
 )
 from bridge.extraction.gemini_schema import (
     CHUNK_PAGES_ENV as CHUNK_PAGES_ENV,
+)
+from bridge.extraction.gemini_schema import (
+    DEFAULT_CALL_TIMEOUT_S as DEFAULT_CALL_TIMEOUT_S,
 )
 from bridge.extraction.gemini_schema import (
     DEFAULT_CHUNK_CONCURRENCY as DEFAULT_CHUNK_CONCURRENCY,
@@ -182,6 +188,9 @@ from bridge.extraction.gemini_schema import (
     _corpus_resolver as _corpus_resolver,
 )
 from bridge.extraction.gemini_schema import (
+    _float_setting as _float_setting,
+)
+from bridge.extraction.gemini_schema import (
     _int_setting as _int_setting,
 )
 from bridge.extraction.gemini_schema import (
@@ -225,6 +234,7 @@ from bridge.extraction.gemini_windows import (
 )
 from bridge.extraction.gemini_windows import (
     _GenAiClientLike,
+    _record_usage_attributes,
 )
 from bridge.extraction.gemini_windows import (
     _leaves as _leaves,
@@ -296,6 +306,7 @@ class GeminiExtractor(GeminiWindowMixin):
         chunk_pages: int | None = None,
         chunk_concurrency: int | None = None,
         max_windows: int = DEFAULT_MAX_WINDOWS,
+        call_timeout_s: float | None = None,
         agent_gym: object = None,
         target_doctype: str | None = None,
         candidate_doctypes: Sequence[str] | None = None,
@@ -332,6 +343,13 @@ class GeminiExtractor(GeminiWindowMixin):
         )
         self._max_windows = _int_setting(
             "max_windows", max_windows, "max_windows", None, DEFAULT_MAX_WINDOWS, 1
+        )
+        self._call_timeout_s = _float_setting(
+            "call_timeout_s",
+            call_timeout_s,
+            CALL_TIMEOUT_ENV,
+            os.environ.get(CALL_TIMEOUT_ENV),
+            DEFAULT_CALL_TIMEOUT_S,
         )
         self._client = client  # injected fake wins; else built lazily on first use
         self._resolver = resolver or artifact_resolver(Path(corpus_root))
@@ -463,61 +481,16 @@ class GeminiExtractor(GeminiWindowMixin):
         # Client (no creds). An injected client (the credential-free tests) wins.
         if self._client is None:
             from google import genai
+            from google.genai import types as genai_types
 
-            self._client = cast(_GenAiClientLike, genai.Client())
+            timeout_ms = max(1, math.ceil(self._call_timeout_s * 1000.0))
+            self._client = cast(
+                _GenAiClientLike,
+                genai.Client(
+                    http_options=genai_types.HttpOptions(timeout=timeout_ms),
+                ),
+            )
         return self._client
-
-    def _finalize_result(
-        self,
-        result: ExtractionResult,
-        *,
-        requested_fields: Sequence[str] | None = None,
-        ontology_revision: str | None = None,
-        revision: object = None,
-    ) -> ExtractionResult:
-        """Apply Stage-B deterministic derivations and matching Agent Gym hints."""
-        import inspect
-
-        active_hints: list[object] = []
-        get_hints = getattr(self._agent_gym, "get_extraction_hints", None)
-        if callable(get_hints):
-            accepts_scope = False
-            try:
-                params: dict[str, inspect.Parameter] = dict(
-                    inspect.signature(get_hints).parameters
-                )
-            except (TypeError, ValueError):
-                params = {}
-            if any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ) or all(
-                (p := params.get(name)) is not None
-                and p.kind
-                in (
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    inspect.Parameter.KEYWORD_ONLY,
-                )
-                for name in ("doctype", "issuer")
-            ):
-                accepts_scope = True
-            if accepts_scope:
-                active_hints = list(
-                    get_hints(
-                        doctype=result.fields.doctype,
-                        issuer=result.fields.issuer or "",
-                    )
-                )
-            else:
-                active_hints = list(get_hints())
-        rev_id = ontology_revision or (
-            self.last_pinned_ontology_revision_id if revision is not None else None
-        )
-        return apply_result_derivations(
-            result,
-            active_hints=active_hints,
-            requested_fields=requested_fields,
-            ontology_revision_id=rev_id,
-        )
 
     async def extract(  # noqa: PLR0913 - public ExtractionPort + ontology scoping contract
         self,
@@ -674,34 +647,28 @@ class GeminiExtractor(GeminiWindowMixin):
                 "finops.traffic_type": "production_inference",
             },
         ) as span:
-            response = await asyncio.to_thread(
-                client.models.generate_content,
-                model=self._model,
-                contents=contents,
-                config=config,
-            )
-            usage = getattr(response, "usage_metadata", None)
-            if usage is not None:
-                in_tok = getattr(usage, "prompt_token_count", None)
-                out_tok = getattr(usage, "candidates_token_count", None)
-                tot_tok = getattr(usage, "total_token_count", None)
-                cached_tok = getattr(usage, "cached_content_token_count", None)
-                thoughts_tok = getattr(usage, "thoughts_token_count", None)
-                if in_tok is not None:
-                    span.set_attribute("gen_ai.usage.input_tokens", int(in_tok))
-                if out_tok is not None:
-                    span.set_attribute("gen_ai.usage.output_tokens", int(out_tok))
-                if tot_tok is not None:
-                    span.set_attribute("gen_ai.usage.total_tokens", int(tot_tok))
-                if cached_tok is not None:
-                    span.set_attribute("gen_ai.usage.cached_tokens", int(cached_tok))
-                    span.set_attribute(
-                        "gen_ai.usage.cache_read.input_tokens", int(cached_tok)
-                    )
-                if thoughts_tok is not None:
-                    span.set_attribute(
-                        "gen_ai.usage.reasoning.output_tokens", int(thoughts_tok)
-                    )
+            try:
+                response = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        client.models.generate_content,
+                        model=self._model,
+                        contents=contents,
+                        config=config,
+                    ),
+                    timeout=self._call_timeout_s,
+                )
+            except TimeoutError as exc:
+                span.set_attribute("error.type", "TimeoutError")
+                span.set_attribute("docubridge.extract.timeout_s", self._call_timeout_s)
+                self._log.warning(
+                    "extraction Gemini call timed out after %.2fs (model=%s)",
+                    self._call_timeout_s,
+                    self._model,
+                )
+                raise TimeoutError(
+                    f"Gemini generate_content timed out after {self._call_timeout_s:.2f}s"
+                ) from exc
+            _record_usage_attributes(span, response)
             return response
 
     async def _generate_validated(
@@ -765,8 +732,10 @@ class GeminiExtractor(GeminiWindowMixin):
 
 
 __all__ = [
+    "CALL_TIMEOUT_ENV",
     "CHUNK_CONCURRENCY_ENV",
     "CHUNK_PAGES_ENV",
+    "DEFAULT_CALL_TIMEOUT_S",
     "DEFAULT_CHUNK_CONCURRENCY",
     "DEFAULT_CHUNK_PAGES",
     "DEFAULT_MAX_ATTEMPTS",
@@ -792,6 +761,7 @@ __all__ = [
     "_Truncated",
     "_coerce_resolved",
     "_corpus_resolver",
+    "_float_setting",
     "_gather_ordered",
     "_int_setting",
     "_is_truncated",

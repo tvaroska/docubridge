@@ -37,40 +37,56 @@ workload auth (Agent Identity) is the P7 GCP transport's job, never a field on t
 
 from __future__ import annotations
 
-import json
-import uuid
+import threading
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal
-from typing import Any, Protocol, runtime_checkable
-from urllib.parse import urljoin, urlparse
+from typing import Any, Protocol, cast, runtime_checkable
 
-from bridge import netguard
 from bridge.followup import FollowupEvent, Notifier
+from bridge.outbound_a2a import (
+    A2A_CARD_WELL_KNOWN_PATH as A2A_CARD_WELL_KNOWN_PATH,
+)
+from bridge.outbound_a2a import (
+    A2A_PROTOCOL_VERSION as A2A_PROTOCOL_VERSION,
+)
+from bridge.outbound_a2a import (
+    TRANSIENT_HTTP_STATUSES as TRANSIENT_HTTP_STATUSES,
+)
+from bridge.outbound_a2a import (
+    A2ASendResult as A2ASendResult,
+)
+from bridge.outbound_a2a import (
+    _HttpClientLike as _HttpClientLike,
+)
+from bridge.outbound_a2a import (
+    _HttpResponseLike as _HttpResponseLike,
+)
+from bridge.outbound_a2a import (
+    _require_outbound_url_allowed as _require_outbound_url_allowed,
+)
+from bridge.outbound_a2a import (
+    discover_a2a_card as discover_a2a_card,
+)
+from bridge.outbound_a2a import (
+    is_transient_http_error as is_transient_http_error,
+)
+from bridge.outbound_a2a import (
+    reconcile_origin as reconcile_origin,
+)
+from bridge.outbound_a2a import (
+    run_with_transient_retry as run_with_transient_retry,
+)
+from bridge.outbound_a2a import (
+    send_a2a_message as send_a2a_message,
+)
+from bridge.outbound_a2a import (
+    stringify_decimals as stringify_decimals,
+)
 from contract.enums import LifecycleStatus
 from contract.wire import ArtifactRef
 
-A2A_PROTOCOL_VERSION = "1.0"
-A2A_CARD_WELL_KNOWN_PATH = "/.well-known/agent-card.json"
-_OUTBOUND_ALLOWLIST_ENVS = ("BRIDGE_PUSH_ALLOWLIST", "BRIDGE_FETCH_ALLOWLIST")
-
-
-def _outbound_allowlist(extra_hosts: frozenset[str] = frozenset()) -> frozenset[str]:
-    allowed = set(extra_hosts)
-    for env_name in _OUTBOUND_ALLOWLIST_ENVS:
-        allowed.update(netguard.allowlist_from_env(env_name))
-    return frozenset(h for h in allowed if h)
-
-
-def _require_outbound_url_allowed(
-    url: str, *, extra_hosts: frozenset[str] = frozenset()
-) -> None:
-    ok, reason = netguard.url_allowed(
-        url, allowlist=_outbound_allowlist(extra_hosts=extra_hosts)
-    )
-    if not ok:
-        raise ValueError(f"outbound A2A URL {url!r} blocked by egress guard: {reason}")
-
+DEFAULT_MAX_RECEIPTS = 10_000
 
 # Party-facing nudge steps. `escalated` is an INTERNAL escalation (dashboard/servicer),
 # not a party send — and max_nudges == 2 (overdue + reminder). See §2(b).
@@ -78,29 +94,6 @@ NUDGE_STEPS: tuple[LifecycleStatus, ...] = (
     LifecycleStatus.overdue,
     LifecycleStatus.reminder,
 )
-
-
-class _HttpResponseLike(Protocol):
-    def raise_for_status(self) -> object: ...
-
-    def json(self) -> object: ...
-
-
-class _HttpClientLike(Protocol):
-    def get(
-        self,
-        url: str,
-        *,
-        headers: dict[str, str] | None = None,
-    ) -> _HttpResponseLike: ...
-
-    def post(
-        self,
-        url: str,
-        *,
-        json: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> _HttpResponseLike: ...
 
 
 @runtime_checkable
@@ -312,9 +305,24 @@ class OutboundClient:
     never collide across activities.
     """
 
-    def __init__(self, transport: OutboundTransport | None = None) -> None:
+    def __init__(
+        self,
+        transport: OutboundTransport | None = None,
+        *,
+        max_receipts: int = DEFAULT_MAX_RECEIPTS,
+    ) -> None:
+        if isinstance(max_receipts, bool) or max_receipts < 1:
+            raise ValueError(f"max_receipts must be >= 1; got {max_receipts!r}")
         self._transport: OutboundTransport = transport or FakeTransport()
-        self._receipts: dict[str, OutboundReceipt] = {}
+        self._max_receipts = max_receipts
+        self._lock = threading.RLock()
+        self._receipts: OrderedDict[str, OutboundReceipt] = OrderedDict()
+
+    def _record_receipt(self, key: str, receipt: OutboundReceipt) -> None:
+        self._receipts[key] = receipt
+        self._receipts.move_to_end(key)
+        while len(self._receipts) > self._max_receipts:
+            self._receipts.popitem(last=False)
 
     def _dispatch(self, message: OutboundMessage) -> bool:
         """Idempotently deliver ANY outbound message over the transport.
@@ -323,22 +331,25 @@ class OutboundClient:
         send), False if the message was delivered now. The per-activity method wraps this
         to mint / return the typed receipt.
         """
-        if (
-            message.idempotency_key in self._receipts
-        ):  # crash-safe re-drive: no double send
-            return True
-        self._transport.deliver(message)
-        return False
+        with self._lock:
+            if (
+                message.idempotency_key in self._receipts
+            ):  # crash-safe re-drive: no double send
+                return True
+            self._transport.deliver(message)
+            return False
 
     def send(self, nudge: Nudge) -> NudgeReceipt:
         """Send an outbound notification through the configured transport."""
         key = nudge.idempotency_key
-        if self._dispatch(nudge):
-            prior = self._receipts[key]
-            return NudgeReceipt(key, prior.nudge, resent=True)  # type: ignore[union-attr]
-        receipt = NudgeReceipt(key, nudge)
-        self._receipts[key] = receipt
-        return receipt
+        with self._lock:
+            if self._dispatch(nudge):
+                self._receipts.move_to_end(key)
+                prior = cast(NudgeReceipt, self._receipts[key])
+                return NudgeReceipt(key, prior.nudge, resent=True)
+            receipt = NudgeReceipt(key, nudge)
+            self._record_receipt(key, receipt)
+            return receipt
 
     def dial(self, dialout: DialOut, *, directory: PeerDirectory) -> DialReceipt:
         """Originate an A2A exchange: Agent-Card discovery GATE → message/send (OUT-3).
@@ -354,26 +365,31 @@ class OutboundClient:
                 f"{dialout.process!r}; advertised: {list(card.processes)}"
             )
         key = dialout.idempotency_key
-        if self._dispatch(dialout):
-            prior = self._receipts[key]
-            return DialReceipt(key, prior.dialout, resent=True)  # type: ignore[union-attr]
-        receipt = DialReceipt(key, dialout)
-        self._receipts[key] = receipt
-        return receipt
+        with self._lock:
+            if self._dispatch(dialout):
+                self._receipts.move_to_end(key)
+                prior = cast(DialReceipt, self._receipts[key])
+                return DialReceipt(key, prior.dialout, resent=True)
+            receipt = DialReceipt(key, dialout)
+            self._record_receipt(key, receipt)
+            return receipt
 
     def deliver(self, delivery: Delivery) -> DeliveryReceipt:
         """Push a finished result outward by reference, idempotently (OUT-4)."""
         key = delivery.idempotency_key
-        if self._dispatch(delivery):
-            prior = self._receipts[key]
-            return DeliveryReceipt(key, prior.delivery, resent=True)  # type: ignore[union-attr]
-        receipt = DeliveryReceipt(key, delivery)
-        self._receipts[key] = receipt
-        return receipt
+        with self._lock:
+            if self._dispatch(delivery):
+                self._receipts.move_to_end(key)
+                prior = cast(DeliveryReceipt, self._receipts[key])
+                return DeliveryReceipt(key, prior.delivery, resent=True)
+            receipt = DeliveryReceipt(key, delivery)
+            self._record_receipt(key, receipt)
+            return receipt
 
     def sent(self) -> list[OutboundReceipt]:
         """Return the chronological tuple of all sent outbound notifications."""
-        return list(self._receipts.values())
+        with self._lock:
+            return list(self._receipts.values())
 
     def send_message(  # noqa: PLR0913 - public A2A client contract with keyword options
         self,
@@ -388,6 +404,11 @@ class OutboundClient:
         timeout: float = 20.0,
         url_reconciler: Callable[[str], str] | None = None,
         auth_header_provider: Callable[[str], dict[str, str]] | None = None,
+        idempotency_key: str | None = None,
+        message_id: str | None = None,
+        max_attempts: int = 3,
+        retry_delay_s: float = 0.05,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> A2ASendResult:
         """Discover a peer's Agent Card and invoke canonical A2A v1.0 ``SendMessage``."""
         return send_a2a_message(
@@ -401,453 +422,12 @@ class OutboundClient:
             timeout=timeout,
             url_reconciler=url_reconciler,
             auth_header_provider=auth_header_provider,
+            idempotency_key=idempotency_key,
+            message_id=message_id,
+            max_attempts=max_attempts,
+            retry_delay_s=retry_delay_s,
+            sleep_fn=sleep_fn,
         )
-
-
-def stringify_decimals(value: object) -> object:
-    """Recursively convert ``Decimal`` values to strings before A2A JSON/Struct encoding."""
-    if isinstance(value, Decimal):
-        return str(value)
-    if isinstance(value, dict):
-        return {k: stringify_decimals(v) for k, v in value.items()}
-    if isinstance(value, list | tuple):
-        return [stringify_decimals(v) for v in value]
-    return value
-
-
-def _host_token(value: str) -> str:
-    parsed = urlparse(value if "//" in value else f"//{value}")
-    host = (parsed.hostname or "").lower()
-    port = parsed.port
-    if (parsed.scheme == "https" and port == 443) or (
-        parsed.scheme == "http" and port == 80
-    ):
-        port = None
-    return f"{host}:{port}" if port is not None else host
-
-
-def reconcile_origin(target_url: str, expected_origin: str) -> str:
-    """Verify a peer card's advertised RPC URL shares the expected origin scheme and host."""
-    target_scheme = urlparse(target_url).scheme.lower()
-    expected_scheme = urlparse(expected_origin).scheme.lower()
-    if target_scheme not in ("http", "https"):
-        raise ValueError(
-            f"peer Agent Card URL {target_url!r} uses unsupported scheme "
-            f"{target_scheme!r}; refusing to send."
-        )
-    advertised = _host_token(target_url)
-    authorized = _host_token(expected_origin)
-    if not advertised or not authorized:
-        raise ValueError(
-            f"peer Agent Card URL {target_url!r} or expected origin "
-            f"{expected_origin!r} is missing a host; refusing to send."
-        )
-    if advertised != authorized:
-        raise ValueError(
-            f"peer Agent Card host {advertised!r} (from {target_url!r}) does not "
-            f"match expected origin host {authorized!r}; refusing to send."
-        )
-    if expected_scheme == "https" and target_scheme != expected_scheme:
-        raise ValueError(
-            f"peer Agent Card scheme {target_scheme!r} (from {target_url!r}) "
-            f"downgrades expected {expected_scheme!r} origin; refusing to send."
-        )
-    return target_url
-
-
-def _strip_outcome_baggage(headers: dict[str, str]) -> dict[str, str]:
-    cleaned: dict[str, str] = {}
-    for key, val in headers.items():
-        if key.lower() == "baggage":
-            kept = [
-                part.strip()
-                for part in val.split(",")
-                if part.strip()
-                and not part.strip()
-                .lower()
-                .startswith(("outcome.id=", "outcome.owner="))
-            ]
-            if kept:
-                cleaned[key] = ",".join(kept)
-        else:
-            cleaned[key] = val
-    return cleaned
-
-
-@dataclass(frozen=True)
-class A2ASendResult:
-    """Parsed canonical A2A v1.0 JSON-RPC ``SendMessage`` response."""
-
-    card_url: str
-    rpc_url: str
-    task_id: str
-    task_state: str
-    card: dict[str, Any]
-    artifacts: tuple[dict[str, Any], ...]
-    task_metadata: dict[str, Any]
-    response_text: str
-
-    def find_data_part(
-        self,
-        *,
-        kind: str | None = None,
-        artifact_name: str | None = None,
-    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None:
-        """Select a JSON data part by ``metadata.kind`` / ``artifact.name`` (never by index)."""
-        if kind or artifact_name:
-            for artifact in self.artifacts:
-                art_name = str(artifact.get("name") or "")
-                art_meta = dict(artifact.get("metadata") or {})
-                for part in artifact.get("parts") or ():
-                    data = part.get("data")
-                    if not isinstance(data, dict):
-                        continue
-                    part_meta = dict(part.get("metadata") or {})
-                    if kind and part_meta.get("kind") == kind:
-                        return data, part_meta, art_meta
-                    if artifact_name and art_name == artifact_name:
-                        return data, part_meta, art_meta
-        for artifact in self.artifacts:
-            art_meta = dict(artifact.get("metadata") or {})
-            for part in artifact.get("parts") or ():
-                data = part.get("data")
-                if isinstance(data, dict):
-                    return data, dict(part.get("metadata") or {}), art_meta
-        return None
-
-    def find_file_uri(
-        self,
-        *,
-        mime_type: str | None = None,
-        artifact_name: str | None = None,
-    ) -> str:
-        """Extract a by-reference document URI from A2A URL parts or artifact metadata."""
-        for artifact in self.artifacts:
-            if artifact_name and str(artifact.get("name") or "") != artifact_name:
-                continue
-            for part in artifact.get("parts") or ():
-                url = str(part.get("url") or "").strip()
-                if not url:
-                    continue
-                part_mime = str(
-                    part.get("mediaType") or part.get("media_type") or ""
-                ).strip()
-                if mime_type is None or part_mime == mime_type:
-                    return url
-        for key in ("pdf_uri", "file_uri"):
-            found = self.find_metadata_value(key)
-            if isinstance(found, str) and found.strip():
-                return found.strip()
-        return ""
-
-    def find_metadata_value(self, key: str) -> object:
-        """Look up a metadata attribute across artifact parts, artifacts, data, task, and card."""
-        for artifact in self.artifacts:
-            for part in artifact.get("parts") or ():
-                part_meta = part.get("metadata")
-                if isinstance(part_meta, dict) and part_meta.get(key) not in (None, ""):
-                    return part_meta[key]
-            art_meta = artifact.get("metadata")
-            if isinstance(art_meta, dict) and art_meta.get(key) not in (None, ""):
-                return art_meta[key]
-            for part in artifact.get("parts") or ():
-                data = part.get("data")
-                if isinstance(data, dict) and data.get(key) not in (None, ""):
-                    return data[key]
-        if self.task_metadata.get(key) not in (None, ""):
-            return self.task_metadata[key]
-        if self.card.get(key) not in (None, ""):
-            return self.card[key]
-        return None
-
-
-def _card_advertises_skill(card: dict[str, Any], expected_skill: str) -> bool:
-    for skill in card.get("skills") or ():
-        if not isinstance(skill, dict):
-            continue
-        if skill.get("id") == expected_skill:
-            return True
-        tags = skill.get("tags") or ()
-        if f"process:{expected_skill}" in tags:
-            return True
-    return False
-
-
-def _resolve_rpc_url(card: dict[str, Any], endpoint_url: str) -> str:
-    interfaces = (
-        card.get("supportedInterfaces") or card.get("supported_interfaces") or ()
-    )
-    for iface in interfaces:
-        if not isinstance(iface, dict):
-            continue
-        binding = str(
-            iface.get("protocolBinding") or iface.get("protocol_binding") or ""
-        ).upper()
-        url = str(iface.get("url") or "").strip()
-        if url and (not binding or binding == "JSONRPC"):
-            return url
-    card_url = str(card.get("url") or "").strip()
-    if card_url:
-        return card_url
-    return f"{endpoint_url.rstrip('/')}/" if endpoint_url else "/"
-
-
-def _build_card_url(endpoint_url: str) -> str:
-    cleaned = endpoint_url.strip()
-    if not cleaned:
-        return A2A_CARD_WELL_KNOWN_PATH
-    if cleaned.endswith((A2A_CARD_WELL_KNOWN_PATH, "/.well-known/agent.json")):
-        return cleaned
-    return f"{cleaned.rstrip('/')}{A2A_CARD_WELL_KNOWN_PATH}"
-
-
-def _reconcile_discovered_rpc_url(
-    card: dict[str, Any],
-    endpoint_url: str,
-    *,
-    http_client: _HttpClientLike | None,
-    url_reconciler: Callable[[str], str] | None,
-    extra_hosts: frozenset[str] = frozenset(),
-) -> str:
-    rpc_url = _resolve_rpc_url(card, endpoint_url)
-    if rpc_url.startswith("/") and endpoint_url.strip():
-        rpc_url = urljoin(f"{endpoint_url.rstrip('/')}/", rpc_url.lstrip("/"))
-    client_base = str(getattr(http_client, "base_url", "") or "").strip()
-    expected_origin = endpoint_url.strip() or client_base
-    if expected_origin:
-        rpc_url = reconcile_origin(rpc_url, expected_origin)
-    if url_reconciler is not None:
-        rpc_url = url_reconciler(rpc_url)
-    if http_client is None:
-        _require_outbound_url_allowed(rpc_url, extra_hosts=extra_hosts)
-    return rpc_url
-
-
-def discover_a2a_card(  # noqa: PLR0913 - public A2A discovery contract with keyword options
-    endpoint_url: str,
-    *,
-    expected_skill: str | None = None,
-    headers: dict[str, str] | None = None,
-    http_client: _HttpClientLike | None = None,
-    timeout: float = 15.0,
-    url_reconciler: Callable[[str], str] | None = None,
-    auth_header_provider: Callable[[str], dict[str, str]] | None = None,
-    extra_hosts: frozenset[str] = frozenset(),
-) -> tuple[dict[str, Any], str, str]:
-    """Fetch ``/.well-known/agent-card.json``, gate on ``expected_skill``, and resolve RPC URL."""
-    card_url = _build_card_url(endpoint_url)
-    if url_reconciler is not None:
-        card_url = url_reconciler(card_url)
-    if http_client is None:
-        _require_outbound_url_allowed(card_url, extra_hosts=extra_hosts)
-    get_headers = _strip_outcome_baggage(dict(headers or {}))
-    get_headers["A2A-Version"] = A2A_PROTOCOL_VERSION
-    if auth_header_provider is not None:
-        get_headers.update(auth_header_provider(card_url))
-
-    if http_client is not None:
-        resp: _HttpResponseLike = http_client.get(card_url, headers=get_headers)
-    else:
-        import httpx
-
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.get(card_url, headers=get_headers)
-    resp.raise_for_status()
-    card = resp.json()
-    if not isinstance(card, dict):
-        raise ValueError(f"Agent Card at {card_url!r} did not return a JSON object.")
-
-    if expected_skill and not _card_advertises_skill(card, expected_skill):
-        advertised = [
-            s.get("id") for s in (card.get("skills") or ()) if isinstance(s, dict)
-        ]
-        raise ValueError(
-            f"peer Agent Card at {card_url!r} does not advertise skill "
-            f"{expected_skill!r}; advertised: {advertised}"
-        )
-
-    rpc_url = _reconcile_discovered_rpc_url(
-        card,
-        endpoint_url,
-        http_client=http_client,
-        url_reconciler=url_reconciler,
-        extra_hosts=extra_hosts,
-    )
-    return card, card_url, rpc_url
-
-
-def _parse_a2a_task_response(
-    task: dict[str, Any],
-    *,
-    card_url: str,
-    rpc_url: str,
-    card: dict[str, Any],
-) -> A2ASendResult:
-    raw_status = task.get("status")
-    status: dict[str, Any] = raw_status if isinstance(raw_status, dict) else {}
-    raw_msg = status.get("message")
-    status_msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else {}
-    artifacts = tuple(a for a in (task.get("artifacts") or ()) if isinstance(a, dict))
-    response_text = " ".join(
-        str(p.get("text"))
-        for p in (status_msg.get("parts") or ())
-        if isinstance(p, dict) and isinstance(p.get("text"), str)
-    ).strip()
-    task_id = str(task.get("id") or "")
-    task_state = str(status.get("state") or "")
-    if task_state in (
-        "TASK_STATE_FAILED",
-        "TASK_STATE_REJECTED",
-        "TASK_STATE_CANCELED",
-    ):
-        raise RuntimeError(
-            f"A2A SendMessage task {task_id!r} at {rpc_url!r} ended in "
-            f"{task_state}: {response_text or 'no details'}"
-        )
-    return A2ASendResult(
-        card_url=card_url,
-        rpc_url=rpc_url,
-        task_id=task_id,
-        task_state=task_state,
-        card=card,
-        artifacts=artifacts,
-        task_metadata=dict(task.get("metadata") or {}),
-        response_text=response_text,
-    )
-
-
-def _parse_a2a_direct_message(
-    direct_msg: dict[str, Any],
-    *,
-    card_url: str,
-    rpc_url: str,
-    card: dict[str, Any],
-) -> A2ASendResult:
-    msg_parts = [p for p in (direct_msg.get("parts") or ()) if isinstance(p, dict)]
-    response_text = " ".join(
-        str(p.get("text")) for p in msg_parts if isinstance(p.get("text"), str)
-    ).strip()
-    return A2ASendResult(
-        card_url=card_url,
-        rpc_url=rpc_url,
-        task_id=str(direct_msg.get("taskId") or ""),
-        task_state="TASK_STATE_COMPLETED",
-        card=card,
-        artifacts=(
-            {
-                "name": "",
-                "parts": msg_parts,
-                "metadata": dict(direct_msg.get("metadata") or {}),
-            },
-        ),
-        task_metadata=dict(direct_msg.get("metadata") or {}),
-        response_text=response_text,
-    )
-
-
-def _build_a2a_rpc_body(
-    payload: dict[str, Any] | None,
-    text: str | None,
-    context_id: str | None,
-) -> dict[str, Any]:
-    sanitized = stringify_decimals(payload) if payload is not None else None
-    parts: list[dict[str, Any]] = []
-    if text is not None:
-        parts.append({"text": text})
-    elif sanitized is not None:
-        parts.append({"text": json.dumps(sanitized, sort_keys=True)})
-    if isinstance(sanitized, dict) and sanitized:
-        parts.append({"data": sanitized, "mediaType": "application/json"})
-    message: dict[str, Any] = {
-        "messageId": uuid.uuid4().hex,
-        "role": "ROLE_USER",
-        "parts": parts,
-    }
-    if context_id:
-        message["contextId"] = context_id
-    return {
-        "jsonrpc": "2.0",
-        "id": uuid.uuid4().hex,
-        "method": "SendMessage",
-        "params": {"message": message},
-    }
-
-
-def send_a2a_message(  # noqa: PLR0913 - public A2A SendMessage contract with keyword options
-    *,
-    endpoint_url: str,
-    payload: dict[str, Any] | None = None,
-    text: str | None = None,
-    expected_skill: str | None = None,
-    context_id: str | None = None,
-    headers: dict[str, str] | None = None,
-    http_client: _HttpClientLike | None = None,
-    timeout: float = 20.0,
-    url_reconciler: Callable[[str], str] | None = None,
-    auth_header_provider: Callable[[str], dict[str, str]] | None = None,
-    extra_hosts: frozenset[str] = frozenset(),
-) -> A2ASendResult:
-    """Discover a peer's Agent Card and send a canonical A2A v1.0 JSON-RPC ``SendMessage``."""
-    card, card_url, rpc_url = discover_a2a_card(
-        endpoint_url,
-        expected_skill=expected_skill,
-        headers=headers,
-        http_client=http_client,
-        timeout=timeout,
-        url_reconciler=url_reconciler,
-        auth_header_provider=auth_header_provider,
-        extra_hosts=extra_hosts,
-    )
-    rpc_body = _build_a2a_rpc_body(payload, text, context_id)
-    post_headers = _strip_outcome_baggage(dict(headers or {}))
-    post_headers.setdefault("content-type", "application/json")
-    post_headers["A2A-Version"] = A2A_PROTOCOL_VERSION
-    if auth_header_provider is not None:
-        post_headers.update(auth_header_provider(rpc_url))
-
-    if http_client is not None:
-        resp: _HttpResponseLike = http_client.post(
-            rpc_url, json=rpc_body, headers=post_headers
-        )
-    else:
-        import httpx
-
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.post(rpc_url, json=rpc_body, headers=post_headers)
-    resp.raise_for_status()
-    body = resp.json()
-    if not isinstance(body, dict):
-        raise RuntimeError(
-            f"A2A SendMessage at {rpc_url!r} returned non-object JSON payload."
-        )
-    if body.get("error"):
-        raise RuntimeError(
-            f"A2A SendMessage JSON-RPC error from {rpc_url!r}: {body['error']}"
-        )
-
-    result = body.get("result") or {}
-    task = result.get("task") if isinstance(result, dict) else None
-    if (
-        not isinstance(task, dict)
-        and isinstance(result, dict)
-        and "artifacts" in result
-    ):
-        task = result
-
-    if isinstance(task, dict):
-        return _parse_a2a_task_response(
-            task, card_url=card_url, rpc_url=rpc_url, card=card
-        )
-
-    direct_msg = result.get("message") if isinstance(result, dict) else None
-    if isinstance(direct_msg, dict):
-        return _parse_a2a_direct_message(
-            direct_msg, card_url=card_url, rpc_url=rpc_url, card=card
-        )
-
-    raise RuntimeError(
-        f"A2A SendMessage response from {rpc_url!r} contained neither a task nor a message."
-    )
 
 
 def default_nudge_message(event: FollowupEvent, party: str) -> str:

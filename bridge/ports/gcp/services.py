@@ -32,6 +32,12 @@ from .common import (
     normalize_gcs_prefix,
     split_bucket_and_prefix,
 )
+from .common import (
+    _host_token as _host_token,
+)
+from .common import (
+    reconcile_card_host as reconcile_card_host,
+)
 
 if TYPE_CHECKING:
     from bridge.edge.skills import SkillMeta
@@ -459,72 +465,27 @@ def _resolve_a2a_config(value: str | None, env: str, what: str) -> str:
     return v
 
 
-def _host_token(value: str) -> str:
-    """Normalize a host / URL / host:port to a comparable `host[:port]` token."""
-    from urllib.parse import urlparse
-
-    parsed = urlparse(value if "//" in value else f"//{value}")
-    host = (parsed.hostname or "").lower()
-    port = parsed.port
-    if (parsed.scheme in ("https", "") and port == 443) or (
-        parsed.scheme == "http" and port == 80
-    ):
-        port = None
-    return f"{host}:{port}" if port is not None else host
-
-
-def reconcile_card_host(advertised_url: str, gateway_host: str) -> str:
-    """Reconcile a peer card's advertised URL against the Gateway-authorized host.
-
-    Under `google-adk >= 2.11.0` same-origin card validation
-    (`RemoteA2aAgent._validate_card_rpc_targets`: a card fetched over the network
-    may only aim RPC traffic at its own origin), the legacy `.mtls` card-repoint
-    hack is deliberately NOT ported. The advertised host MUST equal the
-    Gateway-authorized host; a mismatch raises `ValueError` naming both hosts.
-    """
-    from urllib.parse import urlparse
-
-    adv_scheme = urlparse(advertised_url).scheme.lower()
-    gw_scheme = urlparse(gateway_host).scheme.lower() or "https"
-    if adv_scheme not in ("http", "https") or (
-        gw_scheme == "https" and adv_scheme != "https"
-    ):
-        raise ValueError(
-            f"peer Agent Card URL {advertised_url!r} uses disallowed scheme "
-            f"{adv_scheme!r} for Gateway host {gateway_host!r}; refusing to send."
-        )
-    advertised = _host_token(advertised_url)
-    authorized = _host_token(gateway_host)
-    if not advertised or not authorized:
-        raise ValueError(
-            f"peer Agent Card URL {advertised_url!r} or Gateway-authorized host "
-            f"{gateway_host!r} is missing a host; refusing to send."
-        )
-    if advertised != authorized:
-        raise ValueError(
-            f"peer Agent Card host {advertised!r} (from {advertised_url!r}) does not "
-            f"match the Gateway-authorized host {authorized!r}; refusing to send "
-            "(adk >=2.7 same-origin — no .mtls repoint). Fix the peer card or "
-            "BRIDGE_GATEWAY_HOST, do not repoint."
-        )
-    return advertised_url
-
-
 class _AgentIdentityTransport:
     """Agent-Identity outbound transport (P7-5) — satisfies `OutboundTransport`."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - keyword-only injectable transport config
         self,
         *,
         gateway_host: str,
         sa_email: str,
         id_token_fetcher: Callable[[str], str] | None = None,
         sender: _HttpSender | None = None,
+        max_attempts: int = 3,
+        retry_delay_s: float = 0.05,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         self._gateway_host = gateway_host
         self._sa_email = sa_email
         self._id_token_fetcher = id_token_fetcher
         self._sender = sender
+        self._max_attempts = max_attempts
+        self._retry_delay_s = retry_delay_s
+        self._sleep_fn = sleep_fn
 
     def _fetch_id_token(self, audience: str) -> str:
         if self._id_token_fetcher is not None:
@@ -539,10 +500,22 @@ class _AgentIdentityTransport:
         )
 
     def _post(self, url: str, headers: dict[str, str], body: bytes) -> None:
+        from bridge.outbound import (
+            _require_outbound_url_allowed,
+            run_with_transient_retry,
+        )
+
+        has_idem = any(k.lower() == "idempotency-key" and v for k, v in headers.items())
+        attempts = self._max_attempts if has_idem else 1
         if self._sender is not None:
-            self._sender(url=url, headers=headers, body=body)
+            sender = self._sender
+            run_with_transient_retry(
+                lambda: sender(url=url, headers=headers, body=body),
+                max_attempts=attempts,
+                retry_delay_s=self._retry_delay_s,
+                sleep_fn=self._sleep_fn,
+            )
             return
-        from bridge.outbound import _require_outbound_url_allowed
 
         gw_token = _host_token(self._gateway_host).lower()
         _require_outbound_url_allowed(
@@ -551,8 +524,17 @@ class _AgentIdentityTransport:
         import httpx
 
         with httpx.Client(timeout=20.0) as client:
-            resp = client.post(url, headers=headers, content=body)
-            resp.raise_for_status()
+
+            def _post_once() -> None:
+                resp = client.post(url, headers=headers, content=body)
+                resp.raise_for_status()
+
+            run_with_transient_retry(
+                _post_once,
+                max_attempts=attempts,
+                retry_delay_s=self._retry_delay_s,
+                sleep_fn=self._sleep_fn,
+            )
 
     def deliver(self, message: OutboundMessage) -> None:
         """Deliver a signed A2A envelope to a remote peer endpoint with Cloud Run OIDC credentials."""
@@ -569,6 +551,8 @@ class _AgentIdentityTransport:
             "Authorization": f"Bearer {id_token}",
             "Content-Type": "application/json",
         }
+        if message.idempotency_key:
+            headers["Idempotency-Key"] = message.idempotency_key
         body = str(getattr(message, "message", "")).encode()
         self._post(url, headers, body)
 
@@ -624,6 +608,11 @@ class GcpA2AClient(A2AClientPort):
         timeout: float = 20.0,
         gateway_host: str | None = None,
         id_token_fetcher: Callable[[str], str] | None = None,
+        idempotency_key: str | None = None,
+        message_id: str | None = None,
+        max_attempts: int = 3,
+        retry_delay_s: float = 0.05,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> A2ASendResult:
         """Invoke canonical A2A v1.0 ``SendMessage`` with same-origin reconciliation and OIDC."""
         from bridge.outbound import _require_outbound_url_allowed, send_a2a_message
@@ -679,6 +668,11 @@ class GcpA2AClient(A2AClientPort):
             url_reconciler=reconciler,
             auth_header_provider=_auth_headers,
             extra_hosts=gw_extra_hosts,
+            idempotency_key=idempotency_key,
+            message_id=message_id,
+            max_attempts=max_attempts,
+            retry_delay_s=retry_delay_s,
+            sleep_fn=sleep_fn,
         )
 
 

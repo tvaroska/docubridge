@@ -184,3 +184,47 @@ def _require_async_store_driver(dsn: str) -> str:
             f"Cloud SQL port requires an async Postgres driver; use 'postgresql+asyncpg://…' not {dsn!r}"
         )
     return dsn
+
+
+def _host_token(value: str) -> str:
+    """Normalize a host / URL / host:port to a comparable `host[:port]` token."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(value if "//" in value else f"//{value}")
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if (parsed.scheme in ("https", "") and port == 443) or (
+        parsed.scheme == "http" and port == 80
+    ):
+        port = None
+    return f"{host}:{port}" if port is not None else host
+
+
+def reconcile_card_host(advertised_url: str, gateway_host: str) -> str:
+    """Reconcile a peer card's advertised URL against the Gateway-authorized host."""
+    from urllib.parse import urlparse
+
+    adv_scheme = urlparse(advertised_url).scheme.lower()
+    gw_scheme = urlparse(gateway_host).scheme.lower() or "https"
+    if adv_scheme not in ("http", "https") or (
+        gw_scheme == "https" and adv_scheme != "https"
+    ):
+        raise ValueError(
+            f"peer Agent Card URL {advertised_url!r} uses disallowed scheme "
+            f"{adv_scheme!r} for Gateway host {gateway_host!r}; refusing to send."
+        )
+    advertised = _host_token(advertised_url)
+    authorized = _host_token(gateway_host)
+    if not advertised or not authorized:
+        raise ValueError(
+            f"peer Agent Card URL {advertised_url!r} or Gateway-authorized host "
+            f"{gateway_host!r} is missing a host; refusing to send."
+        )
+    if advertised != authorized:
+        raise ValueError(
+            f"peer Agent Card host {advertised!r} (from {advertised_url!r}) does not "
+            f"match the Gateway-authorized host {authorized!r}; refusing to send "
+            "(adk >=2.7 same-origin — no .mtls repoint). Fix the peer card or "
+            "BRIDGE_GATEWAY_HOST, do not repoint."
+        )
+    return advertised_url

@@ -11,8 +11,10 @@ When ``build_a2a_app`` binds an ``RfpBoard`` (``BRIDGE_RFP_PROCESS``), matching
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from datetime import date
 from typing import TYPE_CHECKING, Any
@@ -28,6 +30,7 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from google.adk.artifacts import BaseArtifactService
+from opentelemetry import context as otel_context
 
 from bridge.collect import Collector, DocumentSubmission
 from bridge.edge.artifacts import (
@@ -81,6 +84,7 @@ from bridge.satisfaction import (
     propose_outstanding,
 )
 from bridge.telemetry.outcome import (
+    OutcomeStatus,
     close_outcome,
     current_outcome_id,
     current_outcome_owner,
@@ -102,6 +106,7 @@ if TYPE_CHECKING:
     from bridge.vault import AuditVaultStore
 
 logger = logging.getLogger(__name__)
+MAX_TRACKED_TASK_OUTCOMES = 4096
 
 
 class CollectExecutor(ExecutorHitlMixin, AgentExecutor):
@@ -119,6 +124,7 @@ class CollectExecutor(ExecutorHitlMixin, AgentExecutor):
         operational_store: OperationalStore | None = None,
         knowledge_catalog: KnowledgeCatalog | None = None,
         freshness_clock: Callable[[], date] | None = None,
+        max_tracked_outcomes: int = MAX_TRACKED_TASK_OUTCOMES,
     ) -> None:
         # Default Collector lazily resolves the extraction port via get_adapter
         # (P1-4). Injectable for tests.
@@ -156,9 +162,15 @@ class CollectExecutor(ExecutorHitlMixin, AgentExecutor):
         # S0-arch-19: the RFP opener's board, bound once by build_a2a_app (bind_rfp);
         # a bare executor routes every CollectRequest to the Collector.
         self._rfp: RfpBoard | None = None
+        if isinstance(max_tracked_outcomes, bool) or max_tracked_outcomes < 1:
+            raise ValueError(
+                f"max_tracked_outcomes must be >= 1; got {max_tracked_outcomes!r}"
+            )
         self._freshness_clock: Callable[[], date] | None = freshness_clock
-        self._task_outcomes: dict[str, str] = {}
-        self._caller_owned_tasks: set[str] = set()
+        self._max_tracked_outcomes = max_tracked_outcomes
+        self._task_outcomes: OrderedDict[str, str] = OrderedDict()
+        self._caller_owned_tasks: OrderedDict[str, None] = OrderedDict()
+        self._paused_tasks: OrderedDict[str, None] = OrderedDict()
 
     def bind_freshness_clock(self, clock: Callable[[], date] | None) -> None:
         """Bind a date clock so Collect evaluates ``validation.yaml`` ``within_days`` rules."""
@@ -258,47 +270,138 @@ class CollectExecutor(ExecutorHitlMixin, AgentExecutor):
         """The bound LLM leg (``None`` in deterministic mode)."""
         return self._llm_leg
 
-    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
-        """Execute an inbound A2A document collection request against the bridge state machine."""
-        cid = context.context_id or context.task_id or "a2a-task"
-        default_owner = (
-            os.environ.get("BRIDGE_APPHUB_APPLICATION_ID", "").strip() or "a2a-edge"
-        )
+    @staticmethod
+    def _default_outcome_owner() -> str:
+        return os.environ.get("BRIDGE_APPHUB_APPLICATION_ID", "").strip() or "a2a-edge"
+
+    def _record_task_outcome(
+        self, cid: str, outcome_id: str, *, caller_owned: bool
+    ) -> None:
+        self._task_outcomes[cid] = outcome_id
+        self._task_outcomes.move_to_end(cid)
+        if caller_owned:
+            self._caller_owned_tasks[cid] = None
+            self._caller_owned_tasks.move_to_end(cid)
+        else:
+            self._caller_owned_tasks.pop(cid, None)
+        while len(self._task_outcomes) > self._max_tracked_outcomes:
+            evicted_cid, _ = self._task_outcomes.popitem(last=False)
+            self._caller_owned_tasks.pop(evicted_cid, None)
+        while len(self._caller_owned_tasks) > self._max_tracked_outcomes:
+            self._caller_owned_tasks.popitem(last=False)
+
+    def _begin_execute_outcome(self, cid: str) -> None:
+        default_owner = self._default_outcome_owner()
         inbound_outcome = current_outcome_id()
         inbound_owner = current_outcome_owner() or default_owner
         stored_outcome = self._task_outcomes.get(cid)
         if inbound_outcome:
-            self._caller_owned_tasks.add(cid)
-            self._task_outcomes[cid] = inbound_outcome
+            self._record_task_outcome(cid, inbound_outcome, caller_owned=True)
             resume_outcome(inbound_outcome, owner=inbound_owner)
         elif stored_outcome:
+            self._task_outcomes.move_to_end(cid)
+            if cid in self._caller_owned_tasks:
+                self._caller_owned_tasks.move_to_end(cid)
             resume_outcome(stored_outcome, owner=default_owner)
         else:
             active_outcome = start_outcome(outcome_id=f"out_{cid}", owner=default_owner)
-            self._task_outcomes[cid] = active_outcome
+            self._record_task_outcome(cid, active_outcome, caller_owned=False)
+
+    def _mark_task_paused(self, context: RequestContext) -> None:
+        task_key = context.task_id or context.context_id or "a2a-task"
+        self._paused_tasks[task_key] = None
+        self._paused_tasks.move_to_end(task_key)
+        while len(self._paused_tasks) > self._max_tracked_outcomes:
+            self._paused_tasks.popitem(last=False)
+
+    def _clear_task_paused(self, context: RequestContext) -> None:
+        task_key = context.task_id or context.context_id or "a2a-task"
+        self._paused_tasks.pop(task_key, None)
+
+    def _finalize_completed_outcome(
+        self, context: RequestContext, turn: ExchangeTurn
+    ) -> None:
+        self._clear_task_paused(context)
+        finalize_completed_turn_outcome(
+            context,
+            turn,
+            caller_owned_tasks=self._caller_owned_tasks,
+            task_outcomes=self._task_outcomes,
+        )
+
+    def _finalize_failed_outcome(
+        self,
+        context: RequestContext,
+        *,
+        subject: str | None = None,
+        status: OutcomeStatus = "failed",
+    ) -> None:
+        cid = context.context_id or context.task_id or "a2a-task"
+        self._clear_task_paused(context)
+        caller_owned = cid in self._caller_owned_tasks
+        self._caller_owned_tasks.pop(cid, None)
+        outcome_id = (
+            self._task_outcomes.pop(cid, None) or current_outcome_id() or f"out_{cid}"
+        )
+        if caller_owned:
+            return
+        close_outcome(
+            status,
+            subject=subject if subject is not None else context.context_id,
+            outcome_id=outcome_id,
+            owner=current_outcome_owner() or self._default_outcome_owner(),
+        )
+
+    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        """Execute an inbound A2A document collection request against the bridge state machine."""
+        cid = context.context_id or context.task_id or "a2a-task"
+        prev_ctx = otel_context.get_current()
+        self._begin_execute_outcome(cid)
+        try:
+            await self._dispatch_execute(context, event_queue)
+        except BaseException as exc:
+            task_key = context.task_id or cid
+            is_paused = task_key in self._paused_tasks or (
+                isinstance(exc, InvalidRequestError)
+                and context.current_task is not None
+                and context.current_task.status.state
+                == TaskState.TASK_STATE_INPUT_REQUIRED
+            )
+            if not is_paused and cid in self._task_outcomes:
+                status: OutcomeStatus = (
+                    "abandoned" if isinstance(exc, asyncio.CancelledError) else "failed"
+                )
+                self._finalize_failed_outcome(
+                    context, subject=context.context_id, status=status
+                )
+            raise
+        finally:
+            if otel_context.get_current() is not prev_ctx:
+                otel_context.attach(prev_ctx)
+
+    async def _dispatch_execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
         message = context.message
         if message is None:
             raise InvalidParamsError(message="inbound A2A request is missing a message")
         route, scope = await self._route_for(message, context.current_task)
 
-        # Dual-path routing (PATH-A/PATH-B): a structured extraction-assertion (no
-        # file bytes) is validate-only — schema + disposition, NO extraction port
-        # call, NO artifact persistence. Everything else keeps today's file/text
-        # collect path unchanged (§2c).
         if route is Route.PATH_A:
+            self._clear_task_paused(context)
             turn = self._build_path_a_turn(message)
             process = decode_intake(message).process
             await self._propose(turn, process, self._candidate_doctypes(process))
             await self._emit_turn(context, event_queue, turn, message)
             return
         if route is Route.COLLECT:
+            self._clear_task_paused(context)
             await self._execute_collect(context, event_queue, message)
             return
         if route is Route.LLM:
+            self._clear_task_paused(context)
             await self._execute_llm_leg(context, event_queue, message)
             return
-        # Defense in depth: ``admit`` refuses G/R5/bad R6 before dispatch (an
-        # exception here would mark the existing task FAILED).
         if route is Route.NO_PENDING_REVIEW:
             raise InvalidRequestError(message=NO_PENDING_REVIEW_TEXT)
         if route is Route.GUARD_REFUSE:
@@ -496,14 +599,13 @@ class CollectExecutor(ExecutorHitlMixin, AgentExecutor):
         status_message = status_message_for(turn)
         emit_turn_payload_summary(turn, state)
         if state == TaskState.TASK_STATE_COMPLETED:
-            finalize_completed_turn_outcome(
-                context,
-                turn,
-                caller_owned_tasks=self._caller_owned_tasks,
-                task_outcomes=self._task_outcomes,
-            )
+            self._finalize_completed_outcome(context, turn)
             await updater.complete(message=status_message)
+        elif state == TaskState.TASK_STATE_INPUT_REQUIRED:
+            await updater.update_status(state, message=status_message)
+            self._mark_task_paused(context)
         else:
+            self._finalize_failed_outcome(context, subject=turn.context_id)
             await updater.update_status(state, message=status_message)
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
@@ -512,15 +614,8 @@ class CollectExecutor(ExecutorHitlMixin, AgentExecutor):
         # escalated stall) to CANCELED; an already-terminal task is not cancelable
         # (the SDK handler enforces both).
         """Cancel an in-flight A2A collection task and emit a cancellation event."""
-        cid = context.context_id or context.task_id or "a2a-task"
-        outcome_id = (
-            self._task_outcomes.pop(cid, None) or current_outcome_id() or f"out_{cid}"
-        )
-        close_outcome(
-            "abandoned",
-            subject=context.context_id,
-            outcome_id=outcome_id,
-            owner="a2a-edge",
+        self._finalize_failed_outcome(
+            context, subject=context.context_id, status="abandoned"
         )
         task_id, context_id = _require_context_ids(context)
         updater = TaskUpdater(event_queue, task_id, context_id)

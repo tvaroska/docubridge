@@ -204,42 +204,58 @@ class GcpExchangeStore(ExchangeStorePort):
         return SqlExchangeStore(_resolve_dsn(db_url))
 
 
-async def _save_with_terminal_retry(
+async def _save_with_terminal_retry(  # noqa: PLR0913 - keyword-only durable save retry options
     inner: TaskStore,
     task: Task,
     context: ServerCallContext,
     *,
     max_attempts: int,
+    retry_delay_s: float = 0.05,
     log: logging.Logger,
 ) -> None:
-    from a2a.server.agent_execution.active_task import TERMINAL_TASK_STATES
+    import asyncio
 
-    terminal = task.status.state in TERMINAL_TASK_STATES
-    attempts = max_attempts if terminal else 1
+    from a2a.server.agent_execution.active_task import TERMINAL_TASK_STATES
+    from a2a.types import TaskState
+
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be >= 1; got {max_attempts}")
+    if retry_delay_s < 0:
+        raise ValueError(f"retry_delay_s must be >= 0; got {retry_delay_s}")
+
+    durable_states = frozenset(TERMINAL_TASK_STATES) | {
+        TaskState.TASK_STATE_INPUT_REQUIRED
+    }
+    should_retry = task.status.state in durable_states
+    attempts = max_attempts if should_retry else 1
     last: Exception | None = None
     for i in range(attempts):
         try:
             await inner.save(task, context)
             return
-        except Exception as e:  # noqa: BLE001 - intentional retry boundary for terminal task persistence
+        except Exception as e:  # noqa: BLE001 - intentional retry boundary for terminal/parked task persistence
             last = e
-            if terminal:
+            if should_retry:
                 log.warning(
-                    "terminal task %s save failed (attempt %d/%d): %r",
+                    "durable task %s save failed (state=%s, attempt %d/%d): %r",
                     task.id,
+                    TaskState.Name(task.status.state),
                     i + 1,
                     attempts,
                     e,
                 )
-    if terminal:
+                if i + 1 < attempts and retry_delay_s > 0:
+                    await asyncio.sleep(retry_delay_s * (2**i))
+    if should_retry:
         log.error(
-            "terminal task %s save exhausted %d retries: %r",
+            "durable task %s save (state=%s) exhausted %d retries: %r",
             task.id,
+            TaskState.Name(task.status.state),
             attempts,
             last,
         )
     if last is None:
-        raise RuntimeError("terminal task save failed without exception")
+        raise RuntimeError("durable task save failed without exception")
     raise last
 
 
@@ -268,10 +284,12 @@ def _terminal_retry_task_store() -> type[TaskStore]:
             inner: TaskStore,
             *,
             attempts: int = 3,
+            retry_delay_s: float = 0.05,
             log: logging.Logger = _LOG,
         ) -> None:
             self._inner = inner
             self._attempts = attempts
+            self._retry_delay_s = retry_delay_s
             self._log = log
 
         async def save(self, task: Task, context: ServerCallContext) -> None:
@@ -280,6 +298,7 @@ def _terminal_retry_task_store() -> type[TaskStore]:
                 task,
                 context,
                 max_attempts=self._attempts,
+                retry_delay_s=self._retry_delay_s,
                 log=self._log,
             )
 
@@ -303,6 +322,7 @@ def _TerminalRetryTaskStore(
     inner: TaskStore,
     *,
     attempts: int = 3,
+    retry_delay_s: float = 0.05,
     log: logging.Logger = _LOG,
 ) -> TaskStore:
     """Construct the terminal-retry task-store wrapper around `inner`.
@@ -311,4 +331,4 @@ def _TerminalRetryTaskStore(
     a2a-sdk import stays inside a method (package import pulls no heavy deps).
     """
     cls = _terminal_retry_task_store()
-    return cls(inner, attempts=attempts, log=log)  # type: ignore[call-arg]
+    return cls(inner, attempts=attempts, retry_delay_s=retry_delay_s, log=log)  # type: ignore[call-arg]

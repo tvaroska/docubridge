@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -80,10 +81,12 @@ DEFAULT_MAX_OUTPUT_TOKENS = 32768
 DEFAULT_CHUNK_PAGES = 8
 DEFAULT_CHUNK_CONCURRENCY = 4
 DEFAULT_MAX_WINDOWS = 128
+DEFAULT_CALL_TIMEOUT_S = 60.0
 
 MAX_OUTPUT_TOKENS_ENV = "BRIDGE_EXTRACTION_MAX_OUTPUT_TOKENS"
 CHUNK_PAGES_ENV = "BRIDGE_EXTRACTION_CHUNK_PAGES"
 CHUNK_CONCURRENCY_ENV = "BRIDGE_EXTRACTION_CHUNK_CONCURRENCY"
+CALL_TIMEOUT_ENV = "BRIDGE_GEMINI_CALL_TIMEOUT_S"
 
 PAGE_WINDOW_INSTRUCTION = """[bridge-page-window {first}-{last}/{total}] This request covers table rows printed on pages {first} to {last} of the attached {total}-page document ONLY. Emit, in printed order, exactly the fields.tables rows printed on those pages (a row belongs to the page it starts on) and no others. Report doctype, issuer, key_fields, legible, overall_confidence and flagged_fields for the document as a whole, as usual. Any row index in a path (flagged_fields, field_reviews, field_confidence) is 0-based WITHIN THIS RESPONSE's table."""
 
@@ -119,6 +122,30 @@ def _int_setting(  # noqa: PLR0913 - exported kwarg/env setting validator
         ) from None
     if parsed < minimum:
         raise ValueError(f"{env} must be an integer >= {minimum}; got {raw!r}")
+    return parsed
+
+
+def _float_setting(
+    name: str, value: float | None, env: str, raw: str | None, default: float
+) -> float:
+    """Resolve a strictly positive finite float from kwarg, env, or default."""
+    if value is not None:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not math.isfinite(value)
+            or value <= 0.0
+        ):
+            raise ValueError(f"{name} must be a positive number; got {value!r}")
+        return float(value)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = float(raw.strip())
+    except ValueError:
+        raise ValueError(f"{env} must be a positive number; got {raw!r}") from None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise ValueError(f"{env} must be a positive number; got {raw!r}")
     return parsed
 
 
@@ -536,8 +563,10 @@ def _parse_extraction(text: str) -> ExtractionResult:
 
 
 __all__ = [
+    "CALL_TIMEOUT_ENV",
     "CHUNK_CONCURRENCY_ENV",
     "CHUNK_PAGES_ENV",
+    "DEFAULT_CALL_TIMEOUT_S",
     "DEFAULT_CHUNK_CONCURRENCY",
     "DEFAULT_CHUNK_PAGES",
     "DEFAULT_MAX_ATTEMPTS",
@@ -557,6 +586,7 @@ __all__ = [
     "_Truncated",
     "_coerce_resolved",
     "_corpus_resolver",
+    "_float_setting",
     "_int_setting",
     "_is_truncated",
     "_mime_for",
